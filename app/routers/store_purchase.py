@@ -916,6 +916,107 @@ def _ensure_monthly_rollover(db: Session):
             pass
 
 
+def _recalculate_item_weighted_average(db: Session, item_id: int):
+    """
+    Authoritative quantity-based Weighted Average Rate engine.
+    Recalculates Weighted Average Rate, Available Quantity, Issued Quantity,
+    and Stock Valuations for an item based on its opening balance and
+    full sequential transaction history (Receipts and Issues).
+    """
+    item = db.get(StorePurchaseItem, item_id)
+    if not item:
+        return None
+
+    txs = (
+        db.query(StorePurchaseStockTransaction)
+        .filter(StorePurchaseStockTransaction.item_id == item_id)
+        .order_by(StorePurchaseStockTransaction.transaction_date.asc(), StorePurchaseStockTransaction.id.asc())
+        .all()
+    )
+
+    rec_txs = [t for t in txs if t.transaction_type == 'RECEIPT']
+    iss_txs = [t for t in txs if t.transaction_type == 'ISSUE']
+
+    first_rate = 0.0
+    for t in rec_txs:
+        if (t.rate or 0) > 0:
+            first_rate = float(t.rate)
+            break
+    if first_rate == 0.0:
+        first_rate = float(item.rate or 0.0)
+
+    tot_rec_tx = sum(float(t.quantity or 0) for t in rec_txs)
+    stored_tot = float(item.total_received_quantity or 0)
+    untracked_open_qty = max(0.0, round(stored_tot - tot_rec_tx, 4))
+
+    avail_qty = 0.0
+    stock_val = 0.0
+    avg_rate = 0.0
+
+    if untracked_open_qty > 0:
+        avail_qty = untracked_open_qty
+        avg_rate = first_rate
+        stock_val = round(avail_qty * avg_rate, 2)
+
+    total_issued = 0.0
+
+    for t in txs:
+        if t.transaction_type == 'RECEIPT':
+            q = float(t.quantity or 0)
+            r = float(t.rate or 0)
+            amt = float(t.amount or round(q * r, 2))
+            if avail_qty > 0 and stock_val > 0:
+                avail_qty = round(avail_qty + q, 4)
+                stock_val = round(stock_val + amt, 2)
+                avg_rate = round(stock_val / avail_qty, 2) if avail_qty > 0 else r
+            else:
+                avail_qty = round(avail_qty + q, 4)
+                avg_rate = r
+                stock_val = round(avail_qty * avg_rate, 2)
+
+            t.amount = round(q * r, 2) if r > 0 else t.amount
+
+        elif t.transaction_type == 'ISSUE':
+            q = float(t.quantity or 0)
+            total_issued += q
+            issue_rate = avg_rate
+            issue_amt = round(q * issue_rate, 2)
+            t.rate = issue_rate
+            t.amount = issue_amt
+
+            avail_qty = max(0.0, round(avail_qty - q, 4))
+            stock_val = max(0.0, round(avail_qty * avg_rate, 2))
+
+    if iss_txs:
+        item.issued_quantity = total_issued
+
+    expected_qty = max(0.0, round(stored_tot - float(item.issued_quantity or 0), 4))
+    item.quantity = expected_qty
+
+    if item.quantity <= 0 and stored_tot <= 0:
+        item.rate = 0.0
+    elif avg_rate > 0:
+        item.rate = avg_rate
+
+    item.status = _calculate_status(
+        item.quantity,
+        getattr(item, 'out_of_stock_limit', 0.0),
+        getattr(item, 'reorder_level', 0.0),
+    )
+
+    for si in item.stock_items:
+        if len(item.stock_items) <= 1:
+            si.rate = item.rate
+            si.available_quantity = item.quantity
+            si.issued_quantity = item.issued_quantity
+            si.total_received_quantity = item.total_received_quantity
+        else:
+            if (si.available_quantity or 0) <= 0:
+                si.rate = 0.0
+
+    return item
+
+
 def _item_response(item: StorePurchaseItem):
     previous_quantity = float(item.previous_quantity or 0)
     current_month_quantity = float(item.current_month_quantity or 0)
@@ -927,13 +1028,20 @@ def _item_response(item: StorePurchaseItem):
 
     rate = float(item.rate or 0.0)
     receipt_txs = [tx for tx in getattr(item, "transactions", []) if tx.transaction_type == "RECEIPT"]
-    if rate <= 0 and receipt_txs:
-        sorted_txs = sorted(receipt_txs, key=lambda x: (x.transaction_date or date.min, x.id or 0), reverse=True)
-        for tx in sorted_txs:
-            if (tx.rate or 0) > 0:
-                rate = round(float(tx.rate), 2)
-                break
-    remaining_stock_amount = round(available_quantity * rate, 2)
+    if rate <= 0 and receipt_txs and (total_quantity > 0 or available_quantity > 0):
+        tot_q = sum(float(tx.quantity or 0) for tx in receipt_txs)
+        tot_a = sum(float(tx.amount or round((tx.quantity or 0) * (tx.rate or 0), 2)) for tx in receipt_txs)
+        if tot_q > 0 and tot_a > 0:
+            rate = round(tot_a / tot_q, 2)
+        else:
+            sorted_txs = sorted(receipt_txs, key=lambda x: (x.transaction_date or date.min, x.id or 0), reverse=True)
+            for tx in sorted_txs:
+                if (tx.rate or 0) > 0:
+                    rate = round(float(tx.rate), 2)
+                    break
+    if available_quantity <= 0 and total_quantity <= 0:
+        rate = 0.0
+    remaining_stock_amount = round(available_quantity * rate) if available_quantity > 0 else 0.0
 
     po_references_map = {}
     mr_pos = set()
@@ -944,6 +1052,7 @@ def _item_response(item: StorePurchaseItem):
             continue
         po_num = tx.reference_no
         tx_uom = tx.original_uom
+        meter_val = None
         try:
             from sqlalchemy.orm import object_session
             s = object_session(tx)
@@ -952,6 +1061,12 @@ def _item_response(item: StorePurchaseItem):
                 if line:
                     if line.uom:
                         tx_uom = line.uom
+                    if line.received_quantity is not None:
+                        qty = float(line.received_quantity)
+                    if line.manual_meter_quantity and float(line.manual_meter_quantity) > 0:
+                        meter_val = round(float(line.manual_meter_quantity), 3)
+                    elif tx.manual_meter_quantity and float(tx.manual_meter_quantity) > 0:
+                        meter_val = round(float(tx.manual_meter_quantity), 3)
                     if not po_num:
                         mr = s.get(StorePurchaseMaterialReceipt, line.receipt_id)
                         if mr and mr.order_id:
@@ -961,12 +1076,17 @@ def _item_response(item: StorePurchaseItem):
         except Exception:
             pass
 
+        if not meter_val and tx.manual_meter_quantity and float(tx.manual_meter_quantity) > 0:
+            meter_val = round(float(tx.manual_meter_quantity), 3)
+        elif not meter_val and tx.original_uom and tx.original_uom.upper() in ("KG", "KGS", "MT") and tx.quantity:
+            meter_val = round(float(tx.quantity), 3)
+
         if not tx_uom:
             tx_uom = item.uom
 
         if po_num:
             mr_pos.add(po_num)
-            qty = float(tx.quantity or 0)
+            qty = float(qty if 'qty' in locals() and qty is not None else (tx.quantity or 0))
             date_str = str(tx.transaction_date) if tx.transaction_date else None
             rate_val = float(tx.rate or 0)
             vendor = tx.vendor_name or item.vendor_name
@@ -979,9 +1099,12 @@ def _item_response(item: StorePurchaseItem):
                     "quantity": round(qty, 3),
                     "rate": rate_val,
                     "uom": tx_uom,
+                    "meter_quantity": meter_val,
                 }
             else:
                 po_references_map[po_num]["quantity"] = round(po_references_map[po_num]["quantity"] + qty, 3)
+                if meter_val is not None:
+                    po_references_map[po_num]["meter_quantity"] = round((po_references_map[po_num].get("meter_quantity") or 0) + meter_val, 3)
                 if date_str and (not po_references_map[po_num]["date"] or date_str > po_references_map[po_num]["date"]):
                     po_references_map[po_num]["date"] = date_str
                 if rate_val and not po_references_map[po_num]["rate"]:
@@ -1037,6 +1160,9 @@ def _item_response(item: StorePurchaseItem):
         "previous_quantity": previous_quantity, "current_month_quantity": current_month_quantity,
         "issued_quantity": issued_quantity,
         "remaining_quantity": available_quantity, "remaining_stock_amount": remaining_stock_amount,
+        "amount": remaining_stock_amount,
+        "rate": rate,
+        "average_rate": rate,
         "po_references": po_references,
 
 
@@ -1470,7 +1596,7 @@ def _record_receipt(db: Session, *, name: str, quantity: float, rate: float, ven
 
 
 
-        stock.rate = rate or stock.rate
+        stock.rate = item.rate
 
 
 
@@ -1579,12 +1705,8 @@ def _record_receipt(db: Session, *, name: str, quantity: float, rate: float, ven
         original_uom=original_uom,
         remarks=tx_remarks,
     ))
-
-
-
-
-
-
+    db.flush()
+    _recalculate_item_weighted_average(db, item.id)
 
     return item
 
@@ -4470,22 +4592,13 @@ def dashboard(_: User = Depends(store_user), db: Session = Depends(get_db)):
 
 
     items = db.query(StorePurchaseItem).all()
-
-
-
-
-
-
-
-    return {"item_count": len(items), "low_stock_count": sum(1 for i in items if i.quantity <= i.reorder_level),
-
-
-
-
-
-
-
-            "purchase_order_count": db.query(StorePurchaseOrder).filter(StorePurchaseOrder.is_deleted == False).count()}
+    total_stock_value = sum(round((i.quantity or 0) * (i.rate or 0), 2) for i in items if (i.quantity or 0) > 0 and (i.rate or 0) > 0)
+    return {
+        "item_count": len(items),
+        "low_stock_count": sum(1 for i in items if i.quantity <= i.reorder_level),
+        "total_stock_value": round(total_stock_value, 2),
+        "purchase_order_count": db.query(StorePurchaseOrder).filter(StorePurchaseOrder.is_deleted == False).count()
+    }
 
 
 
@@ -4543,11 +4656,7 @@ def _merge_same_items(db: Session):
                     needs_commit = True
 
                 db.flush()
-                # Update primary stock item available quantity
-                si = db.query(StorePurchaseStockItem).filter(StorePurchaseStockItem.material_id == primary.id).first()
-                if si:
-                    si.total_received_quantity = primary.total_received_quantity
-                    si.available_quantity = primary.quantity
+                _recalculate_item_weighted_average(db, primary.id)
 
         if needs_commit:
             db.commit()
@@ -4648,6 +4757,8 @@ def _heal_swapped_groups(db: Session) -> list:
                         pass
                 db.query(StorePurchaseStockItem).filter(StorePurchaseStockItem.material_id == item.id).delete()
                 db.delete(item)
+                db.flush()
+                _recalculate_item_weighted_average(db, existing.id)
                 action = "merged"
             else:
                 item.name = real_group
@@ -4704,14 +4815,6 @@ def inventory(_: User = Depends(store_user), db: Session = Depends(get_db)):
                     it.vendor_name = None
                     needs_commit = True
             else:
-                rec_txs = [tx for tx in getattr(it, "transactions", []) if tx.transaction_type == "RECEIPT"]
-                if (it.rate or 0) <= 0 and rec_txs:
-                    sorted_txs = sorted(rec_txs, key=lambda x: (x.transaction_date or date.min, x.id or 0), reverse=True)
-                    for tx in sorted_txs:
-                        if (tx.rate or 0) > 0:
-                            it.rate = round(float(tx.rate), 2)
-                            needs_commit = True
-                            break
                 for si in getattr(it, "stock_items", []):
                     if len(it.stock_items) <= 1 and si.rate != it.rate:
                         si.rate = it.rate
@@ -4877,6 +4980,10 @@ def create_item(payload: ItemPayload, _: User = Depends(store_admin), db: Sessio
         item.total_received_quantity = float(item.previous_quantity or 0) + float(item.current_month_quantity or 0)
         item.quantity = item.total_received_quantity - float(item.issued_quantity or 0)
     item.month_key = date.today().strftime("%Y-%m")
+    db.flush()
+    _recalculate_item_weighted_average(db, item.id)
+    db.flush()
+    _recalculate_item_weighted_average(db, item.id)
     db.commit(); db.refresh(item)
 
 
@@ -5040,6 +5147,8 @@ def update_item(item_id: int, payload: ItemPayload, _: User = Depends(store_admi
 
 
 
+    db.flush()
+    _recalculate_item_weighted_average(db, item.id)
     db.commit(); db.refresh(item)
 
 
@@ -5522,10 +5631,13 @@ def issue_item(item_id: int, payload: IssuePayload, user: User = Depends(store_a
 def _transaction_response(tx: StorePurchaseStockTransaction):
     # Resolve PO number via receipt_line_id → MR line → MR → PO
     po_number = None
+    received_rate = None
     if tx.receipt_line_id:
         try:
             line = object_session(tx).get(StorePurchaseMaterialReceiptLine, tx.receipt_line_id)
             if line:
+                if line.unit_rate is not None:
+                    received_rate = float(line.unit_rate)
                 mr = object_session(tx).get(StorePurchaseMaterialReceipt, line.receipt_id)
                 if mr:
                     po = object_session(tx).get(StorePurchaseOrder, mr.order_id)
@@ -5534,33 +5646,31 @@ def _transaction_response(tx: StorePurchaseStockTransaction):
         except Exception:
             pass
 
+    if received_rate is None and tx.transaction_type == "RECEIPT":
+        if tx.original_quantity and float(tx.original_quantity) > 0 and tx.amount:
+            received_rate = round(float(tx.amount) / float(tx.original_quantity), 2)
+        elif tx.rate:
+            received_rate = float(tx.rate)
 
-
-
-
-
-
-    return {"id": tx.id, "type": tx.transaction_type, "quantity": tx.quantity, "rate": tx.rate, "amount": tx.amount,
-
-
-
-
-
-
-
-            "date": tx.transaction_date, "vendor_name": tx.vendor_name, "reference_no": tx.reference_no,
-
-
-
-
-
-
-
-            "required_for": tx.required_for, "issued_to": tx.issued_to, "location": tx.location, "remarks": tx.remarks,
-            "po_number": po_number,
-            "manual_meter_quantity": getattr(tx, "manual_meter_quantity", None),
-            "original_quantity": getattr(tx, "original_quantity", None),
-            "original_uom": getattr(tx, "original_uom", None)}
+    return {
+        "id": tx.id,
+        "type": tx.transaction_type,
+        "quantity": tx.quantity,
+        "rate": tx.rate,
+        "received_rate": received_rate,
+        "amount": tx.amount,
+        "date": tx.transaction_date,
+        "vendor_name": tx.vendor_name,
+        "reference_no": tx.reference_no,
+        "required_for": tx.required_for,
+        "issued_to": tx.issued_to,
+        "location": tx.location,
+        "remarks": tx.remarks,
+        "po_number": po_number,
+        "manual_meter_quantity": getattr(tx, "manual_meter_quantity", None),
+        "original_quantity": getattr(tx, "original_quantity", None),
+        "original_uom": getattr(tx, "original_uom", None),
+    }
 
 
 
@@ -5644,6 +5754,13 @@ def item_po_numbers(item_id: int, _: User = Depends(store_user), db: Session = D
         vendor = (po.supplier if po else None) or mr.vendor_name or tx.vendor_name or item.vendor_name
         uom = line.uom or tx.original_uom or item.uom
 
+        # Meter quantity: use manual_meter_quantity if set, else use tx.quantity when original_uom was MT
+        meter_qty = None
+        if line.manual_meter_quantity and float(line.manual_meter_quantity) > 0:
+            meter_qty = round(float(line.manual_meter_quantity), 3)
+        elif tx.original_uom and tx.original_uom.upper() in ("MT", "KG", "KGS") and tx.quantity:
+            meter_qty = round(float(tx.quantity), 3)
+
         if num not in po_map:
             po_map[num] = {
                 "po_number": num,
@@ -5652,9 +5769,12 @@ def item_po_numbers(item_id: int, _: User = Depends(store_user), db: Session = D
                 "quantity": round(qty, 3),
                 "rate": rate,
                 "uom": uom,
+                "meter_quantity": meter_qty,
             }
         else:
             po_map[num]["quantity"] = round(po_map[num]["quantity"] + qty, 3)
+            if meter_qty is not None:
+                po_map[num]["meter_quantity"] = round((po_map[num].get("meter_quantity") or 0) + meter_qty, 3)
             if date_str and (not po_map[num]["date"] or date_str > po_map[num]["date"]):
                 po_map[num]["date"] = date_str
             if rate and not po_map[num]["rate"]:
@@ -5685,6 +5805,8 @@ def item_po_numbers(item_id: int, _: User = Depends(store_user), db: Session = D
         rate = float(tx.rate or 0)
         vendor = tx.vendor_name or item.vendor_name
         uom = tx.original_uom or item.uom
+        # meter_quantity from manual_meter_quantity on the transaction
+        meter_qty = round(float(tx.manual_meter_quantity), 3) if tx.manual_meter_quantity and float(tx.manual_meter_quantity) > 0 else None
 
         if num not in po_map:
             po_map[num] = {
@@ -5694,9 +5816,12 @@ def item_po_numbers(item_id: int, _: User = Depends(store_user), db: Session = D
                 "quantity": round(qty, 3),
                 "rate": rate,
                 "uom": uom,
+                "meter_quantity": meter_qty,
             }
         else:
             po_map[num]["quantity"] = round(po_map[num]["quantity"] + qty, 3)
+            if meter_qty is not None:
+                po_map[num]["meter_quantity"] = round((po_map[num].get("meter_quantity") or 0) + meter_qty, 3)
             if date_str and (not po_map[num]["date"] or date_str > po_map[num]["date"]):
                 po_map[num]["date"] = date_str
             if rate and not po_map[num]["rate"]:
@@ -8188,6 +8313,7 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
 
     if lines_changed:
         receipt_line_ids = [line.id for line in receipt.lines]
+        affected_item_ids = set()
         if receipt_line_ids:
             from datetime import date as _date
             txs = db.query(StorePurchaseStockTransaction).filter(
@@ -8195,6 +8321,7 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
             ).all()
 
             for tx in txs:
+                affected_item_ids.add(tx.item_id)
                 item = db.get(StorePurchaseItem, tx.item_id)
                 if item:
                     qty = float(tx.quantity or 0)
@@ -8210,21 +8337,6 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                         getattr(item, 'out_of_stock_limit', 0.0),
                         getattr(item, 'reorder_level', 0.0)
                     )
-                    if item.quantity <= 0:
-                        item.rate = 0.0
-                        if item.reference_no and tx.reference_no and item.reference_no == tx.reference_no:
-                            item.reference_no = None
-                            item.vendor_name = None
-                    else:
-                        rem_tx = db.query(StorePurchaseStockTransaction).filter(
-                            StorePurchaseStockTransaction.item_id == item.id,
-                            StorePurchaseStockTransaction.id != tx.id,
-                            StorePurchaseStockTransaction.transaction_type == 'RECEIPT'
-                        ).order_by(StorePurchaseStockTransaction.id.desc()).first()
-                        if rem_tx:
-                            item.rate = rem_tx.rate or 0.0
-                            item.vendor_name = rem_tx.vendor_name
-                            item.reference_no = rem_tx.reference_no
 
                 stock_items = db.query(StorePurchaseStockItem).filter(
                     StorePurchaseStockItem.material_id == tx.item_id
@@ -8234,9 +8346,6 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                     si = stock_items[0]
                     si.total_received_quantity = max(0.0, float(si.total_received_quantity or 0) - float(tx.quantity or 0))
                     si.available_quantity = max(0.0, float(si.available_quantity or 0) - float(tx.quantity or 0))
-                    if (si.available_quantity or 0) <= 0:
-                        si.rate = 0.0
-                        si.vendor_name = None
                 elif len(stock_items) > 1:
                     matched_line = next((ln for ln in receipt.lines if ln.id == tx.receipt_line_id), None)
                     if matched_line:
@@ -8245,9 +8354,6 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                             if (si.name or '').strip().lower() == norm_name:
                                 si.total_received_quantity = max(0.0, float(si.total_received_quantity or 0) - float(tx.quantity or 0))
                                 si.available_quantity = max(0.0, float(si.available_quantity or 0) - float(tx.quantity or 0))
-                                if (si.available_quantity or 0) <= 0:
-                                    si.rate = 0.0
-                                    si.vendor_name = None
                                 break
 
                 tx.receipt_line_id = None
@@ -8282,7 +8388,7 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                     meter_qty = float(line.manual_meter_quantity)
                     line_amt = round(line.received_quantity * line.unit_rate, 2)
                     meter_rate = round(line_amt / meter_qty, 2) if meter_qty > 0 else line.unit_rate
-                    _record_receipt(
+                    rec_item = _record_receipt(
                         db,
                         name=group_name,
                         stock_item=item_name,
@@ -8298,8 +8404,10 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                         original_quantity=line.received_quantity,
                         original_uom=line.uom or "Kg",
                     )
+                    if rec_item:
+                        affected_item_ids.add(rec_item.id)
                 else:
-                    _record_receipt(
+                    rec_item = _record_receipt(
                         db,
                         name=group_name,
                         stock_item=item_name,
@@ -8312,6 +8420,12 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                         user_name=user.name,
                         receipt_line_id=line.id,
                     )
+                    if rec_item:
+                        affected_item_ids.add(rec_item.id)
+
+        db.flush()
+        for aff_id in affected_item_ids:
+            _recalculate_item_weighted_average(db, aff_id)
 
         _refresh_po_received_status(db, order)
 
@@ -8349,6 +8463,7 @@ def delete_material_receipt(receipt_id: int, user: User = Depends(store_admin), 
 
     receipt_line_ids = [line.id for line in receipt.lines]
 
+    affected_item_ids = set()
     # Reverse inventory postings linked to this receipt
     if receipt_line_ids:
         from datetime import date as _date
@@ -8357,6 +8472,7 @@ def delete_material_receipt(receipt_id: int, user: User = Depends(store_admin), 
         ).all()
 
         for tx in txs:
+            affected_item_ids.add(tx.item_id)
             # Reverse on StorePurchaseItem
             item = db.get(StorePurchaseItem, tx.item_id)
             if item:
@@ -8373,21 +8489,6 @@ def delete_material_receipt(receipt_id: int, user: User = Depends(store_admin), 
                     getattr(item, 'out_of_stock_limit', 0.0),
                     getattr(item, 'reorder_level', 0.0)
                 )
-                if item.quantity <= 0:
-                    item.rate = 0.0
-                    if item.reference_no and tx.reference_no and item.reference_no == tx.reference_no:
-                        item.reference_no = None
-                        item.vendor_name = None
-                else:
-                    rem_tx = db.query(StorePurchaseStockTransaction).filter(
-                        StorePurchaseStockTransaction.item_id == item.id,
-                        StorePurchaseStockTransaction.id != tx.id,
-                        StorePurchaseStockTransaction.transaction_type == 'RECEIPT'
-                    ).order_by(StorePurchaseStockTransaction.id.desc()).first()
-                    if rem_tx:
-                        item.rate = rem_tx.rate or 0.0
-                        item.vendor_name = rem_tx.vendor_name
-                        item.reference_no = rem_tx.reference_no
 
             stock_items = db.query(StorePurchaseStockItem).filter(
                 StorePurchaseStockItem.material_id == tx.item_id
@@ -8396,9 +8497,6 @@ def delete_material_receipt(receipt_id: int, user: User = Depends(store_admin), 
                 si = stock_items[0]
                 si.total_received_quantity = max(0.0, float(si.total_received_quantity or 0) - float(tx.quantity or 0))
                 si.available_quantity = max(0.0, float(si.available_quantity or 0) - float(tx.quantity or 0))
-                if (si.available_quantity or 0) <= 0:
-                    si.rate = 0.0
-                    si.vendor_name = None
             elif len(stock_items) > 1:
                 matched_line = next((ln for ln in receipt.lines if ln.id == tx.receipt_line_id), None)
                 if matched_line:
@@ -8407,9 +8505,6 @@ def delete_material_receipt(receipt_id: int, user: User = Depends(store_admin), 
                         if (si.name or '').strip().lower() == norm_name:
                             si.total_received_quantity = max(0.0, float(si.total_received_quantity or 0) - float(tx.quantity or 0))
                             si.available_quantity = max(0.0, float(si.available_quantity or 0) - float(tx.quantity or 0))
-                            if (si.available_quantity or 0) <= 0:
-                                si.rate = 0.0
-                                si.vendor_name = None
                             break
 
             tx.receipt_line_id = None
@@ -8417,6 +8512,8 @@ def delete_material_receipt(receipt_id: int, user: User = Depends(store_admin), 
             db.delete(tx)
 
         db.flush()
+        for aff_id in affected_item_ids:
+            _recalculate_item_weighted_average(db, aff_id)
 
     # Soft-delete: move to Recently Deleted for 24 hours
     now = datetime.utcnow()
