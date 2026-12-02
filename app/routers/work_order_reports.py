@@ -182,6 +182,7 @@ def get_work_order_sales_report(
             client_name=s.client_name,
             subtotal=round(taxable_amount, 2),
             gst_amount=round(gst_amount, 2),
+            freight=float(s.freight or 0),
             grand_total=round(row_price, 2),
             credit_note_amount=round(cn_amount, 2),
             payment_status=s.payment_status.value if hasattr(s.payment_status, 'value') else str(s.payment_status),

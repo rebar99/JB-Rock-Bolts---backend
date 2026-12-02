@@ -17,6 +17,7 @@ from app.database import get_db
 from app.models.models import (
     HRAttendance,
     HRAttendanceClose,
+    HRAttendanceTrackedEmployee,
     HREmployee,
     HRSalary,
     HRSalaryAudit,
@@ -24,7 +25,7 @@ from app.models.models import (
     SystemLog,
     User,
 )
-from app.routers.upload_helpers import read_upload_bytes, save_upload_bytes
+from app.routers.upload_helpers import make_excel_response, read_upload_bytes, save_upload_bytes, style_header_row
 from app.utils.auth import get_current_user
 from app import notifications
 
@@ -700,8 +701,11 @@ def delete_employee(
         db.query(HRSalaryAudit).filter(HRSalaryAudit.salary_id == sal.id).delete()
         db.delete(sal)
 
-    # Delete related attendance records
+    # Delete related attendance and performance-tracking records
     db.query(HRAttendance).filter(HRAttendance.employee_id == emp_id).delete()
+    db.query(HRAttendanceTrackedEmployee).filter(
+        HRAttendanceTrackedEmployee.employee_id == emp_id
+    ).delete()
 
     emp_name = emp.name
     emp_code = emp.employee_code
@@ -807,6 +811,7 @@ def get_monthly_attendance(
 
         # If employee is inactive and requested month/year is strictly after their inactive date, hide them
         inact = getattr(emp, "inactive_date", None)
+        doj = getattr(emp, "date_of_joining", None)
         if not emp.is_active and inact:
             if ((year > inact.year) or (year == inact.year and month > inact.month)) and not emp_att:
                 continue
@@ -830,6 +835,7 @@ def get_monthly_attendance(
             "location": emp.location,
             "is_active": emp.is_active,
             "inactive_date": inact.isoformat() if inact else None,
+            "date_of_joining": doj.isoformat() if doj else None,
             "attendance": emp_att,
             "ot": emp_ot,
             "total_ot_hours": total_ot_hours if "total_ot_hours" in dir() else 0,
@@ -878,6 +884,11 @@ def mark_attendance(
         raise HTTPException(404, "Employee not found")
     if not emp.is_active:
         raise HTTPException(400, f"Cannot mark attendance: {emp.name} is Inactive.")
+    if emp.date_of_joining and payload.attendance_date < emp.date_of_joining:
+        raise HTTPException(
+            400,
+            f"Cannot mark attendance for {emp.name} before joining date ({emp.date_of_joining.strftime('%d-%m-%Y')}).",
+        )
     existing = db.query(HRAttendance).filter(
         HRAttendance.employee_id == payload.employee_id,
         HRAttendance.attendance_date == payload.attendance_date,
@@ -942,13 +953,19 @@ def bulk_mark_attendance(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    active_emp_ids = {e.id for e in db.query(HREmployee.id).filter(HREmployee.is_active == True).all()}
+    active_emp_doj = {
+        e.id: e.date_of_joining
+        for e in db.query(HREmployee.id, HREmployee.date_of_joining).filter(HREmployee.is_active == True).all()
+    }
     valid_records = []
     for rec in payload.records:
         if rec.attendance_date > date.today():
             continue  # Future dates are skipped
-        if rec.employee_id not in active_emp_ids:
+        if rec.employee_id not in active_emp_doj:
             continue  # Inactive employees are skipped
+        doj = active_emp_doj[rec.employee_id]
+        if doj and rec.attendance_date < doj:
+            continue  # Pre-joining dates are skipped
         if rec.status not in VALID_STATUSES:
             raise HTTPException(400, f"Invalid status '{rec.status}'")
         valid_records.append(rec)
@@ -1132,6 +1149,11 @@ def mark_ot(
         raise HTTPException(404, "Employee not found")
     if not emp.is_active:
         raise HTTPException(400, f"Cannot mark OT: {emp.name} is Inactive.")
+    if emp.date_of_joining and payload.attendance_date < emp.date_of_joining:
+        raise HTTPException(
+            400,
+            f"Cannot mark OT for {emp.name} before joining date ({emp.date_of_joining.strftime('%d-%m-%Y')}).",
+        )
 
     # Check if month is locked
     close_rec = db.query(HRAttendanceClose).filter(
@@ -1211,6 +1233,461 @@ def clear_ot(
         existing.updated_by = current_user.name
         db.commit()
     return {"success": True}
+
+
+# ─────────────────────────────────────────────
+# Attendance Performance & Sunday Working Tracking (Selected Employees Only)
+# ─────────────────────────────────────────────
+
+class PerformanceSelectionUpdate(BaseModel):
+    employee_ids: List[int]
+
+
+def _build_performance_report(
+    db: Session,
+    month: int,
+    year: int,
+    employee_id: Optional[int] = None,
+    sunday_working_only: bool = False,
+    full_attendance_only: bool = False,
+    search: Optional[str] = None,
+) -> dict:
+    """Compute monthly attendance performance & Sunday working metrics for selected employees only."""
+    if not 1 <= month <= 12:
+        raise HTTPException(400, "Month must be between 1 and 12.")
+    days_in_month = calendar.monthrange(year, month)[1]
+
+    tracked_ids = {
+        row[0]
+        for row in db.query(HRAttendanceTrackedEmployee.employee_id).all()
+    }
+
+    if not tracked_ids:
+        return {
+            "month": month,
+            "year": year,
+            "days_in_month": days_in_month,
+            "selected_count": 0,
+            "selected_employees": [],
+            "employees": [],
+            "summary": {
+                "selected_count": 0,
+                "filtered_count": 0,
+                "total_present_days": 0,
+                "sunday_working_days": 0,
+                "weekly_off": 0,
+                "holidays": 0,
+                "absent_days": 0,
+                "half_days": 0,
+                "paid_leaves": 0,
+                "unpaid_leaves": 0,
+                "total_leaves": 0,
+                "attendance_percentage": 0.0,
+                "sunday_working_employees_count": 0,
+                "full_attendance_employees_count": 0,
+            },
+        }
+
+    selected_employees = (
+        db.query(HREmployee)
+        .filter(HREmployee.id.in_(tracked_ids))
+        .order_by(HREmployee.display_order.asc(), HREmployee.id.asc())
+        .all()
+    )
+
+    selected_employees_meta = [
+        {
+            "employee_id": emp.id,
+            "employee_code": emp.employee_code,
+            "name": emp.name,
+            "designation": emp.designation,
+            "location": emp.location,
+            "is_active": emp.is_active,
+        }
+        for emp in selected_employees
+    ]
+
+    att_records = (
+        db.query(HRAttendance)
+        .filter(
+            HRAttendance.employee_id.in_(tracked_ids),
+            HRAttendance.month == month,
+            HRAttendance.year == year,
+        )
+        .all()
+    )
+    records_by_emp: dict = {}
+    for rec in att_records:
+        records_by_emp.setdefault(rec.employee_id, []).append(rec)
+
+    search_q = (search or "").strip().lower()
+    rows = []
+    sum_working_days = 0
+    sum_effective_present = 0.0
+
+    for emp in selected_employees:
+        if employee_id is not None and emp.id != employee_id:
+            continue
+        if search_q:
+            haystack = f"{emp.name or ''} {emp.employee_code or ''} {emp.designation or ''} {emp.location or ''}".lower()
+            if search_q not in haystack:
+                continue
+
+        recs = records_by_emp.get(emp.id, [])
+        day_status_map = {r.attendance_date.day: r.status for r in recs}
+        p_count = sum(1 for r in recs if r.status == "P")
+        tr_count = sum(1 for r in recs if r.status == "TR")
+        total_present = p_count + tr_count
+
+        # Count Sunday Working ONLY when Sunday is marked Present (P). WO/HOL/others do not count.
+        sunday_working_dates = sorted(
+            r.attendance_date.isoformat()
+            for r in recs
+            if r.attendance_date.weekday() == 6 and r.status == "P"
+        )
+        sunday_working = len(sunday_working_dates)
+
+        weekly_off = sum(1 for r in recs if r.status == "WO")
+        holidays = sum(1 for r in recs if r.status == "HOL")
+        absent = sum(1 for r in recs if r.status == "A")
+        half_deducted = sum(1 for r in recs if r.status == "H")
+        half_no_deduction = sum(1 for r in recs if r.status in ("HD", "HP"))
+        half_days = half_deducted + half_no_deduction
+        paid_leaves = sum(1 for r in recs if r.status in ("PL", "L"))
+        unpaid_leaves = sum(1 for r in recs if r.status == "UL")
+        total_leaves = paid_leaves + unpaid_leaves
+
+        # Expected working days in the month up to reference_days (excluding WO, HOL, and unmarked Sundays)
+        today_dt = date.today()
+        if (year, month) < (today_dt.year, today_dt.month):
+            reference_days = days_in_month
+        elif (year, month) == (today_dt.year, today_dt.month):
+            max_marked_day = max(day_status_map.keys(), default=0)
+            reference_days = max(today_dt.day, max_marked_day)
+        else:
+            reference_days = 0
+
+        working_days = 0
+        for d in range(1, reference_days + 1):
+            st_d = day_status_map.get(d)
+            if st_d in ("WO", "HOL"):
+                continue
+            if st_d is None and date(year, month, d).weekday() == 6:
+                continue
+            working_days += 1
+
+        effective_present = total_present + (half_days * 0.5)
+        attendance_pct = round(min(100.0, (effective_present / working_days) * 100), 1) if working_days > 0 else 0.0
+        is_full_attendance = bool(working_days > 0 and attendance_pct == 100.0)
+
+        if sunday_working_only and sunday_working <= 0:
+            continue
+        if full_attendance_only and not is_full_attendance:
+            continue
+
+        sum_working_days += working_days
+        sum_effective_present += effective_present
+
+        rows.append({
+            "employee_id": emp.id,
+            "employee_code": emp.employee_code,
+            "name": emp.name,
+            "designation": emp.designation,
+            "location": emp.location,
+            "is_active": emp.is_active,
+            "present_only": p_count,
+            "travel_days": tr_count,
+            "total_present": total_present,
+            "sunday_working": sunday_working,
+            "sunday_working_dates": sunday_working_dates,
+            "weekly_off": weekly_off,
+            "holidays": holidays,
+            "absent": absent,
+            "half_days": half_days,
+            "half_days_deducted": half_deducted,
+            "half_days_no_deduction": half_no_deduction,
+            "paid_leaves": paid_leaves,
+            "unpaid_leaves": unpaid_leaves,
+            "leaves": total_leaves,
+            "working_days": working_days,
+            "effective_present": effective_present,
+            "attendance_percentage": attendance_pct,
+            "is_full_attendance": is_full_attendance,
+        })
+
+    agg_pct = round((sum_effective_present / sum_working_days) * 100, 1) if sum_working_days > 0 else 0.0
+
+    return {
+        "month": month,
+        "year": year,
+        "days_in_month": days_in_month,
+        "selected_count": len(selected_employees),
+        "selected_employees": selected_employees_meta,
+        "employees": rows,
+        "summary": {
+            "selected_count": len(selected_employees),
+            "filtered_count": len(rows),
+            "total_present_days": sum(r["total_present"] for r in rows),
+            "sunday_working_days": sum(r["sunday_working"] for r in rows),
+            "weekly_off": sum(r["weekly_off"] for r in rows),
+            "holidays": sum(r["holidays"] for r in rows),
+            "absent_days": sum(r["absent"] for r in rows),
+            "half_days": sum(r["half_days"] for r in rows),
+            "paid_leaves": sum(r["paid_leaves"] for r in rows),
+            "unpaid_leaves": sum(r["unpaid_leaves"] for r in rows),
+            "total_leaves": sum(r["leaves"] for r in rows),
+            "attendance_percentage": agg_pct,
+            "sunday_working_employees_count": sum(1 for r in rows if r["sunday_working"] > 0),
+            "full_attendance_employees_count": sum(1 for r in rows if r["is_full_attendance"]),
+        },
+    }
+
+
+@router.get("/attendance/performance/selection")
+def get_performance_employee_selection(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return all employees with their saved selection state for Performance & Sunday Working tracking."""
+    employees = db.query(HREmployee).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    tracked_ids = {
+        row[0]
+        for row in db.query(HRAttendanceTrackedEmployee.employee_id).all()
+    }
+    return {
+        "selected_ids": [e.id for e in employees if e.id in tracked_ids],
+        "employees": [
+            {
+                "id": e.id,
+                "employee_code": e.employee_code,
+                "name": e.name,
+                "designation": e.designation,
+                "location": e.location,
+                "is_active": e.is_active,
+                "inactive_date": e.inactive_date.isoformat() if e.inactive_date else None,
+                "selected": e.id in tracked_ids,
+            }
+            for e in employees
+        ],
+    }
+
+
+@router.put("/attendance/performance/selection")
+def update_performance_employee_selection(
+    payload: PerformanceSelectionUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Persist checkbox selection of employees for Performance & Sunday Working tracking."""
+    requested_ids = set(payload.employee_ids or [])
+    valid_ids = set()
+    if requested_ids:
+        valid_ids = {
+            row[0]
+            for row in db.query(HREmployee.id).filter(HREmployee.id.in_(requested_ids)).all()
+        }
+
+    existing_rows = db.query(HRAttendanceTrackedEmployee).all()
+    existing_ids = {r.employee_id for r in existing_rows}
+
+    to_remove = existing_ids - valid_ids
+    to_add = valid_ids - existing_ids
+
+    if to_remove:
+        db.query(HRAttendanceTrackedEmployee).filter(
+            HRAttendanceTrackedEmployee.employee_id.in_(to_remove)
+        ).delete(synchronize_session=False)
+
+    for emp_id in sorted(to_add):
+        db.add(HRAttendanceTrackedEmployee(
+            employee_id=emp_id,
+            selected_by=current_user.name,
+        ))
+
+    db.commit()
+
+    try:
+        log = SystemLog(
+            action="Attendance Performance Selection Updated",
+            entity_type="HRAttendanceTrackedEmployee",
+            entity_name="Performance Tracking",
+            details=f"{current_user.name} updated tracked employees for Attendance Performance & Sunday Working ({len(valid_ids)} selected).",
+            changed_fields=f"Selected Employees: {len(valid_ids)}",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+
+    ordered_ids = [
+        row[0]
+        for row in db.query(HREmployee.id)
+        .filter(HREmployee.id.in_(valid_ids))
+        .order_by(HREmployee.display_order.asc(), HREmployee.id.asc())
+        .all()
+    ] if valid_ids else []
+
+    return {"success": True, "selected_ids": ordered_ids, "selected_count": len(ordered_ids)}
+
+
+@router.get("/attendance/performance")
+def get_attendance_performance_report(
+    month: int = Query(...),
+    year: int = Query(...),
+    employee_id: Optional[int] = Query(None),
+    sunday_working_only: bool = Query(False),
+    full_attendance_only: bool = Query(False),
+    search: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Fetch Attendance Performance & Sunday Working report for selected employees only."""
+    return _build_performance_report(
+        db=db,
+        month=month,
+        year=year,
+        employee_id=employee_id,
+        sunday_working_only=sunday_working_only,
+        full_attendance_only=full_attendance_only,
+        search=search,
+    )
+
+
+@router.get("/attendance/performance/export")
+def export_attendance_performance_excel(
+    month: int = Query(...),
+    year: int = Query(...),
+    employee_id: Optional[int] = Query(None),
+    sunday_working_only: bool = Query(False),
+    full_attendance_only: bool = Query(False),
+    search: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Export Attendance Performance & Sunday Working report (selected employees only) to Excel (.xlsx)."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+
+    report = _build_performance_report(
+        db=db,
+        month=month,
+        year=year,
+        employee_id=employee_id,
+        sunday_working_only=sunday_working_only,
+        full_attendance_only=full_attendance_only,
+        search=search,
+    )
+
+    MONTH_NAMES = [
+        "", "January", "February", "March", "April", "May", "June",
+        "July", "August", "September", "October", "November", "December",
+    ]
+    month_label = MONTH_NAMES[month] if 1 <= month <= 12 else str(month)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Performance & Sunday Working"
+
+    headers = [
+        "S.No",
+        "Employee Name",
+        "Employee Code",
+        "Designation",
+        "Location",
+        "Total Present",
+        "Sunday Working",
+        "Weekly Off",
+        "Holidays",
+        "Absent",
+        "Half Day",
+        "Paid Leaves",
+        "Unpaid Leaves",
+        "Total Leaves",
+        "Attendance %",
+        "Sunday Working Dates",
+    ]
+    ws.append(headers)
+    style_header_row(ws, len(headers))
+
+    thin_border = Border(
+        left=Side(style="thin", color="D1D5DB"),
+        right=Side(style="thin", color="D1D5DB"),
+        top=Side(style="thin", color="D1D5DB"),
+        bottom=Side(style="thin", color="D1D5DB"),
+    )
+
+    for idx, emp in enumerate(report["employees"], start=1):
+        sunday_dates_str = ", ".join(
+            datetime.strptime(d, "%Y-%m-%d").strftime("%d %b")
+            for d in emp["sunday_working_dates"]
+        ) if emp["sunday_working_dates"] else "-"
+        ws.append([
+            idx,
+            emp["name"],
+            emp["employee_code"],
+            emp["designation"] or "-",
+            emp["location"] or "-",
+            emp["total_present"],
+            emp["sunday_working"],
+            emp["weekly_off"],
+            emp["holidays"],
+            emp["absent"],
+            emp["half_days"],
+            emp["paid_leaves"],
+            emp["unpaid_leaves"],
+            emp["leaves"],
+            f"{emp['attendance_percentage']}%",
+            sunday_dates_str,
+        ])
+
+    # Summary / Totals row
+    s = report["summary"]
+    if report["employees"]:
+        total_row_idx = len(report["employees"]) + 2
+        ws.append([
+            "",
+            f"TOTAL ({len(report['employees'])} Selected)",
+            "",
+            "",
+            "",
+            s["total_present_days"],
+            s["sunday_working_days"],
+            s["weekly_off"],
+            s["holidays"],
+            s["absent_days"],
+            s["half_days"],
+            s["paid_leaves"],
+            s["unpaid_leaves"],
+            s["total_leaves"],
+            f"{s['attendance_percentage']}%",
+            "",
+        ])
+        total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
+        total_font = Font(bold=True, size=10)
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=total_row_idx, column=col_idx)
+            c.fill = total_fill
+            c.font = total_font
+            c.border = thin_border
+            c.alignment = Alignment(horizontal="center" if col_idx not in (2, 4, 5, 16) else "left", vertical="center")
+
+    for row_idx in range(2, len(report["employees"]) + 2):
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=row_idx, column=col_idx)
+            c.border = thin_border
+            c.alignment = Alignment(horizontal="center" if col_idx not in (2, 4, 5, 16) else "left", vertical="center")
+
+    col_widths = [8, 24, 15, 18, 16, 14, 16, 12, 11, 10, 11, 12, 14, 13, 14, 28]
+    for col_idx, w in enumerate(col_widths, start=1):
+        ws.column_dimensions[get_column_letter(col_idx)].width = w
+
+    filename = f"Attendance_Performance_{month_label}_{year}.xlsx"
+    return make_excel_response(wb, filename)
 
 
 

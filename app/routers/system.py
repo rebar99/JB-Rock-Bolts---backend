@@ -23,7 +23,7 @@ from app.models.models import (
     StorePurchaseStockTransfer, StorePurchaseOrder, StorePurchaseOrderDetail,
     StorePurchaseOrderLine, StorePurchaseOrderApproval, StorePurchaseOrderActivity,
     StorePurchaseMaterialReceipt, StorePurchaseMaterialReceiptLine,
-    HREmployee, HRAttendance, HRAttendanceClose, HRSalaryConfig, HRSalary, HRSalaryAudit
+    HREmployee, HRAttendance, HRAttendanceClose, HRAttendanceTrackedEmployee, HRSalaryConfig, HRSalary, HRSalaryAudit
 )
 
 router = APIRouter(prefix="/api/system", tags=["System"])
@@ -84,6 +84,7 @@ MARKETING_MODELS = [
 HR_MODELS = [
     HREmployee,
     HRAttendanceClose,
+    HRAttendanceTrackedEmployee,
     HRSalaryConfig,
     HRAttendance,
     HRSalary,

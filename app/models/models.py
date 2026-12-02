@@ -1532,6 +1532,23 @@ class HRAttendanceClose(Base):
     __table_args__ = (UniqueConstraint("month", "year", name="uq_hr_attendance_close"),)
 
 
+class HRAttendanceTrackedEmployee(Base):
+    """Employees explicitly selected for Attendance Performance & Sunday Working tracking."""
+    __tablename__ = "hr_attendance_tracked_employees"
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(
+        Integer,
+        ForeignKey("hr_employees.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    selected_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    employee = relationship("HREmployee")
+
+
 class HRSalaryConfig(Base):
     __tablename__ = "hr_salary_config"
     id = Column(Integer, primary_key=True)
