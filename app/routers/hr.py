@@ -243,6 +243,7 @@ class SalaryUpdateRequest(BaseModel):
     esi_deduction: Optional[float] = None
     tds_deduction: Optional[float] = None
     other_deductions: Optional[float] = None
+    basic_amount: Optional[float] = None
     hra_amount: Optional[float] = None
     conveyance_amount: Optional[float] = None
     medical_amount: Optional[float] = None
@@ -320,6 +321,7 @@ def hr_dashboard(
     salary_pending = sum(float(s.net_salary or 0) for s in month_salaries if s.payment_status in ("Pending", "Approved"))
     salary_on_hold = sum(float(s.net_salary or 0) for s in month_salaries if s.payment_status == "On Hold")
 
+    paid_days_map = _build_salary_paid_days_map(month_salaries, db)
     salaries_list = []
     for s in month_salaries:
         salaries_list.append({
@@ -330,6 +332,7 @@ def hr_dashboard(
             "designation": s.employee.designation if s.employee else "",
             "location": s.employee.location if s.employee else "",
             "present_days": float(s.present_days or 0),
+            "total_paid_days": paid_days_map.get(s.id, float(s.present_days or 0)),
             "basic_salary": float(s.basic_salary or 0),
             "total_deductions": float(s.total_deductions or 0),
             "net_salary": float(s.net_salary or 0),
@@ -822,8 +825,10 @@ def get_monthly_attendance(
                 counts[s] += 1
         # Merge legacy "L" into "PL" for clean unified display
         counts["PL"] += counts.get("L", 0)
+        counts["L"] = 0
         # Merge legacy "HP" into "HD" (Half Day No Deduction)
         counts["HD"] += counts.get("HP", 0)
+        counts["HP"] = 0
         # Total OT hours for this employee this month
         emp_ot = ot_map.get(emp.id, {})
         total_ot_hours = sum(v["ot_hours"] for v in emp_ot.values())
@@ -1738,6 +1743,79 @@ def update_salary_config(
 # Salary
 # ─────────────────────────────────────────────
 
+def _normalize_day_count(val: float):
+    rounded = round(float(val or 0), 1)
+    return int(rounded) if rounded == int(rounded) else rounded
+
+
+def _summarize_attendance_records(att_records, half_day_factor: float = 0.5) -> dict:
+    """Count attendance statuses and compute total paid days from HRAttendance rows."""
+    present = sum(1 for a in att_records if a.status == "P")
+    travel = sum(1 for a in att_records if a.status == "TR")
+    absent = sum(1 for a in att_records if a.status == "A")
+    half = sum(1 for a in att_records if a.status == "H")
+    half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
+    paid_leave = sum(1 for a in att_records if a.status in ("L", "PL"))
+    unpaid_leave = sum(1 for a in att_records if a.status == "UL")
+    wo = sum(1 for a in att_records if a.status == "WO")
+    hol = sum(1 for a in att_records if a.status == "HOL")
+    total_paid_days = _normalize_day_count(
+        present + travel + paid_leave + wo + hol + half_paid + half * half_day_factor
+    )
+    return {
+        "present": present,
+        "travel": travel,
+        "absent": absent,
+        "half": half,
+        "half_paid": half_paid,
+        "paid_leave": paid_leave,
+        "unpaid_leave": unpaid_leave,
+        "wo": wo,
+        "hol": hol,
+        "total_paid_days": total_paid_days,
+    }
+
+
+def _build_salary_paid_days_map(salaries: List[HRSalary], db: Session, half_day_factor: Optional[float] = None) -> dict:
+    """Batch-resolve total paid days (P + TR + PL + HD + WO + HOL + H*factor) per salary ID."""
+    if not salaries:
+        return {}
+    if half_day_factor is None:
+        cfg = _get_config(db)
+        half_day_factor = float(cfg.get("half_day_factor", 0.5))
+    emp_ids = {s.employee_id for s in salaries}
+    months = {s.month for s in salaries}
+    years = {s.year for s in salaries}
+    att_rows = (
+        db.query(HRAttendance)
+        .filter(
+            HRAttendance.employee_id.in_(emp_ids),
+            HRAttendance.month.in_(months),
+            HRAttendance.year.in_(years),
+        )
+        .all()
+    )
+    by_key: dict = {}
+    for rec in att_rows:
+        by_key.setdefault((rec.employee_id, rec.month, rec.year), []).append(rec)
+
+    result = {}
+    for s in salaries:
+        recs = by_key.get((s.employee_id, s.month, s.year))
+        if recs:
+            result[s.id] = _summarize_attendance_records(recs, half_day_factor)["total_paid_days"]
+        else:
+            fallback = (
+                float(s.present_days or 0)
+                + float(s.paid_leave_days or 0)
+                + float(s.weekly_offs or 0)
+                + float(s.holidays or 0)
+                + float(s.half_days or 0) * half_day_factor
+            )
+            result[s.id] = _normalize_day_count(fallback if fallback > 0 else float(s.total_working_days or 0))
+    return result
+
+
 def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Session, overrides: dict) -> dict:
     import calendar as cal_module
     days_in_month = cal_module.monthrange(year, month)[1]
@@ -1764,24 +1842,25 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
         HRAttendance.year == year,
     ).all()
 
-    present = sum(1 for a in att_records if a.status == "P")
-    travel = sum(1 for a in att_records if a.status == "TR")
-    absent = sum(1 for a in att_records if a.status == "A")
-    half = sum(1 for a in att_records if a.status == "H")
-    half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
-    paid_leave = sum(1 for a in att_records if a.status in ("L", "PL"))
-    unpaid_leave = sum(1 for a in att_records if a.status == "UL")
-    wo = sum(1 for a in att_records if a.status == "WO")
-    hd = sum(1 for a in att_records if a.status in ("HOL",))
+    att_summary = _summarize_attendance_records(att_records, half_day_factor)
+    present = att_summary["present"]
+    travel = att_summary["travel"]
+    absent = att_summary["absent"]
+    half = att_summary["half"]
+    half_paid = att_summary["half_paid"]
+    paid_leave = att_summary["paid_leave"]
+    unpaid_leave = att_summary["unpaid_leave"]
+    wo = att_summary["wo"]
+    hd = att_summary["hol"]
 
     # IMPORTANT:
-    # 1) Weekly Off (WO), Holiday (HD), Paid Leave (PL/L), Travel (TR), and Half Day (Paid/HP) are 100% PAID (no salary cut).
+    # 1) Weekly Off (WO), Holiday (HOL), Paid Leave (PL/L), Travel (TR), and Half Day (HD/HP) are 100% PAID (no salary cut).
     # 2) Travel (TR) counts as Present on official tour/duty.
     # 3) Half Day (H) is paid half_day_factor (0.5), remainder (0.5) is deducted.
-    # 4) Half Day (HP) is 100% paid (no deduction).
+    # 4) Half Day (HD/HP) is 100% paid (no deduction).
     # 5) Unpaid Leave (UL) and Absent (A) have full day salary deducted (paise katenge).
-    total_present_days = round(present + travel + paid_leave + half_paid + half * half_day_factor, 1)
-    total_paid_days = round(present + travel + paid_leave + wo + hd + half_paid + half * half_day_factor, 1)
+    total_paid_days = att_summary["total_paid_days"]
+    total_present_days = total_paid_days
 
     # Detect unmarked/missing days in the month (e.g. joined mid-month or unrecorded dates)
     total_marked = present + travel + absent + half + half_paid + paid_leave + unpaid_leave + wo + hd
@@ -1976,7 +2055,18 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
     }
 
 
-def _salary_to_dict(s: HRSalary) -> dict:
+def _salary_to_dict(s: HRSalary, total_paid_days: Optional[float] = None, db: Optional[Session] = None) -> dict:
+    if total_paid_days is None and db is not None:
+        total_paid_days = _build_salary_paid_days_map([s], db).get(s.id)
+    if total_paid_days is None:
+        fallback = (
+            float(s.present_days or 0)
+            + float(s.paid_leave_days or 0)
+            + float(s.weekly_offs or 0)
+            + float(s.holidays or 0)
+            + float(s.half_days or 0) * 0.5
+        )
+        total_paid_days = _normalize_day_count(fallback if fallback > 0 else float(s.total_working_days or 0))
     d = {
         "id": s.id,
         "employee_id": s.employee_id,
@@ -1985,6 +2075,7 @@ def _salary_to_dict(s: HRSalary) -> dict:
         "present_salary": float(s.present_salary or 0),
         "total_working_days": s.total_working_days,
         "present_days": float(s.present_days or 0),
+        "total_paid_days": total_paid_days,
         "paid_leave_days": float(s.paid_leave_days or 0),
         "unpaid_leave_days": float(s.unpaid_leave_days or 0),
         "absent_days": float(s.absent_days or 0),
@@ -2110,7 +2201,12 @@ def preview_salary(
     ).first()
 
     if existing_salary and not payload.force_recalc and payload.hra_amount is None and payload.conveyance_amount is None and payload.medical_amount is None:
-        # If salary already saved and no custom overrides passed in preview, reflect the actual saved values
+        # If salary already saved and no custom overrides passed in preview, reflect saved overrides.
+        # Keep Basic Salary synced to live attendance unless the salary is finalized (Paid).
+        if existing_salary.payment_status == "Paid":
+            calc["present_salary"] = float(existing_salary.present_salary if existing_salary.present_salary is not None else calc["present_salary"])
+            calc["base_salary"] = float(existing_salary.basic_salary if existing_salary.basic_salary is not None else 0)
+            calc["basic_salary"] = calc["base_salary"]
         calc["hra"] = float(existing_salary.hra if existing_salary.hra is not None else 0)
         calc["conveyance"] = float(existing_salary.conveyance if existing_salary.conveyance is not None else 0)
         calc["conveyance_amount"] = calc["conveyance"]
@@ -2171,7 +2267,7 @@ def preview_salary(
         "salary_config": cfg,
         "existing_salary_id": existing_salary.id if existing_salary else None,
         "existing_salary_status": existing_salary.payment_status if existing_salary else None,
-        "existing_salary_data": _salary_to_dict(existing_salary) if existing_salary else None,
+        "existing_salary_data": _salary_to_dict(existing_salary, total_paid_days=calc["total_paid_days"]) if existing_salary else None,
         "is_attendance_closed": bool(close_rec and close_rec.is_closed),
     }
 
@@ -2245,7 +2341,7 @@ def generate_salary(
     except Exception:
         pass
 
-    return _salary_to_dict(sal)
+    return _salary_to_dict(sal, total_paid_days=calc["total_paid_days"])
 
 
 @router.get("/salary")
@@ -2267,7 +2363,8 @@ def list_salaries(
     if employee_id:
         q = q.filter(HRSalary.employee_id == employee_id)
     salaries = q.order_by(HRSalary.year.desc(), HRSalary.month.desc(), HREmployee.display_order.asc(), HREmployee.id.asc()).all()
-    return [_salary_to_dict(s) for s in salaries]
+    paid_days_map = _build_salary_paid_days_map(salaries, db)
+    return [_salary_to_dict(s, total_paid_days=paid_days_map.get(s.id)) for s in salaries]
 
 
 @router.get("/salary/{sal_id}")
@@ -2275,7 +2372,7 @@ def get_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = 
     s = db.get(HRSalary, sal_id)
     if not s:
         raise HTTPException(404, "Salary record not found")
-    result = _salary_to_dict(s)
+    result = _salary_to_dict(s, db=db)
     result["audit_logs"] = [
         {"action": a.action, "old_status": a.old_status, "new_status": a.new_status,
          "changed_by": a.changed_by,
@@ -2301,6 +2398,8 @@ def update_salary(
     for k, v in payload.model_dump(exclude_unset=True).items():
         if v is not None and hasattr(s, k):
             setattr(s, k, v)
+    if payload.basic_amount is not None:
+        s.basic_salary = payload.basic_amount
     if payload.hra_amount is not None:
         s.hra = payload.hra_amount
     if payload.conveyance_amount is not None:
@@ -2346,7 +2445,74 @@ def update_salary(
     except Exception:
         pass
 
-    return _salary_to_dict(s)
+    return _salary_to_dict(s, db=db)
+
+
+@router.post("/salary/{sal_id}/recalculate")
+def recalculate_salary(
+    sal_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Recalculate an existing (non-Paid) salary record from latest attendance and employee salary."""
+    s = db.get(HRSalary, sal_id)
+    if not s:
+        raise HTTPException(404, "Salary record not found")
+    if s.payment_status == "Paid":
+        raise HTTPException(400, "Cannot recalculate a paid salary record.")
+    emp = s.employee or db.get(HREmployee, s.employee_id)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+
+    old_net = float(s.net_salary or 0)
+    old_basic = float(s.basic_salary or 0)
+    cfg = _get_config(db)
+    overrides = {
+        "advance_deduction": float(s.advance_deduction or 0),
+        "other_deductions": float(s.other_deductions or 0),
+        "allowances": float(s.allowances or 0),
+        "bonus": float(s.bonus or 0),
+    }
+    calc = _calculate_salary(emp, s.month, s.year, cfg, db, overrides)
+    for k, v in calc.items():
+        if hasattr(HRSalary, k):
+            setattr(s, k, v)
+
+    db.add(HRSalaryAudit(
+        salary_id=s.id,
+        action="recalculate",
+        old_status=s.payment_status,
+        new_status=s.payment_status,
+        changed_by=current_user.name,
+        notes=(
+            f"Recalculated from attendance ({calc['total_paid_days']} paid days): "
+            f"Basic ₹{old_basic:,.0f} → ₹{float(s.basic_salary or 0):,.0f}, "
+            f"Net ₹{old_net:,.0f} → ₹{float(s.net_salary or 0):,.0f}"
+        ),
+    ))
+    db.commit()
+    db.refresh(s)
+
+    try:
+        MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+        m_name = MONTH_NAMES[s.month] if 1 <= s.month <= 12 else str(s.month)
+        log = SystemLog(
+            action="Salary Recalculated",
+            entity_type="HRSalary",
+            entity_name=emp.name,
+            details=f"Salary for {emp.name} ({m_name} {s.year}) recalculated from latest attendance by {current_user.name}. Net: ₹{float(s.net_salary or 0):,.2f}.",
+            changed_fields=f"Basic: ₹{old_basic:,.0f} → ₹{float(s.basic_salary or 0):,.0f}, Net: ₹{old_net:,.0f} → ₹{float(s.net_salary or 0):,.0f}",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+
+    return _salary_to_dict(s, total_paid_days=calc["total_paid_days"])
 
 
 @router.post("/salary/{sal_id}/approve")
@@ -2381,7 +2547,7 @@ def approve_salary(sal_id: int, db: Session = Depends(get_db), current_user: Use
     except Exception:
         pass
 
-    return _salary_to_dict(s)
+    return _salary_to_dict(s, db=db)
 
 
 @router.post("/salary/{sal_id}/mark-paid")
@@ -2430,7 +2596,7 @@ def mark_salary_paid(
     except Exception:
         pass
 
-    return _salary_to_dict(s)
+    return _salary_to_dict(s, db=db)
 
 
 @router.post("/salary/{sal_id}/hold")
@@ -2464,7 +2630,7 @@ def hold_salary(sal_id: int, db: Session = Depends(get_db), current_user: User =
     except Exception:
         pass
 
-    return _salary_to_dict(s)
+    return _salary_to_dict(s, db=db)
 
 
 @router.delete("/salary/{sal_id}")
@@ -2526,6 +2692,7 @@ def salary_slip(sal_id: int, db: Session = Depends(get_db), current_user: User =
     if not s:
         raise HTTPException(404, "Salary record not found")
     emp = s.employee
+    paid_days = _build_salary_paid_days_map([s], db).get(s.id, float(s.present_days or 0))
     MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June",
                    "July", "August", "September", "October", "November", "December"]
     return {
@@ -2543,10 +2710,12 @@ def salary_slip(sal_id: int, db: Session = Depends(get_db), current_user: User =
             "attendance": {
                 "total_working_days": s.total_working_days,
                 "present_days": float(s.present_days or 0),
+                "total_paid_days": paid_days,
                 "paid_leave_days": float(s.paid_leave_days or 0),
                 "absent_days": float(s.absent_days or 0),
                 "half_days": float(s.half_days or 0),
                 "weekly_offs": float(s.weekly_offs or 0),
+                "holidays": float(s.holidays or 0),
             },
             "earnings": {
                 "basic_salary": float(s.basic_salary or 0),
