@@ -964,7 +964,7 @@ def _recalculate_item_weighted_average(db: Session, item_id: int):
         if t.transaction_type == 'RECEIPT':
             q = float(t.quantity or 0)
             r = float(t.rate or 0)
-            amt = float(t.amount or round(q * r, 2))
+            amt = round(q * r, 2) if r > 0 else float(t.amount or 0)
             if avail_qty > 0 and stock_val > 0:
                 avail_qty = round(avail_qty + q, 4)
                 stock_val = round(stock_val + amt, 2)
@@ -985,7 +985,7 @@ def _recalculate_item_weighted_average(db: Session, item_id: int):
             t.amount = issue_amt
 
             avail_qty = max(0.0, round(avail_qty - q, 4))
-            stock_val = max(0.0, round(avail_qty * avg_rate, 2))
+            stock_val = max(0.0, round(stock_val - issue_amt, 2))
 
     if iss_txs:
         item.issued_quantity = total_issued
@@ -1027,7 +1027,9 @@ def _item_response(item: StorePurchaseItem):
     available_quantity = float(item.quantity if item.quantity is not None else (total_quantity - issued_quantity))
 
     rate = float(item.rate or 0.0)
-    receipt_txs = [tx for tx in getattr(item, "transactions", []) if tx.transaction_type == "RECEIPT"]
+    all_txs = list(getattr(item, "transactions", []) or [])
+    receipt_txs = [tx for tx in all_txs if tx.transaction_type == "RECEIPT"]
+    issue_txs = [tx for tx in all_txs if tx.transaction_type == "ISSUE"]
     if rate <= 0 and receipt_txs and (total_quantity > 0 or available_quantity > 0):
         tot_q = sum(float(tx.quantity or 0) for tx in receipt_txs)
         tot_a = sum(float(tx.amount or round((tx.quantity or 0) * (tx.rate or 0), 2)) for tx in receipt_txs)
@@ -1041,7 +1043,26 @@ def _item_response(item: StorePurchaseItem):
                     break
     if available_quantity <= 0 and total_quantity <= 0:
         rate = 0.0
-    remaining_stock_amount = round(available_quantity * rate) if available_quantity > 0 else 0.0
+
+    def _tx_exact_amount(tx):
+        if tx.quantity is not None and tx.rate is not None and float(tx.rate) > 0:
+            return round(float(tx.quantity) * float(tx.rate), 2)
+        return round(float(tx.amount or 0), 2)
+
+    if available_quantity <= 0:
+        remaining_stock_amount = 0.0
+    elif all_txs:
+        tot_rec_tx_qty = sum(float(tx.quantity or 0) for tx in receipt_txs)
+        untracked_open_qty = max(0.0, round(total_quantity - tot_rec_tx_qty, 4))
+        first_rate = next((float(tx.rate) for tx in sorted(receipt_txs, key=lambda x: (x.transaction_date or date.min, x.id or 0)) if (tx.rate or 0) > 0), rate)
+        open_val = round(untracked_open_qty * first_rate, 2) if untracked_open_qty > 0 else 0.0
+        sum_rec_amt = sum(_tx_exact_amount(tx) for tx in receipt_txs)
+        sum_iss_amt = sum(_tx_exact_amount(tx) for tx in issue_txs)
+        remaining_stock_amount = max(0.0, round(sum_rec_amt - sum_iss_amt + open_val, 2))
+        if available_quantity > 0 and remaining_stock_amount > 0:
+            rate = round(remaining_stock_amount / available_quantity, 2)
+    else:
+        remaining_stock_amount = round(available_quantity * rate, 2)
 
     po_references_map = {}
     mr_pos = set()
@@ -5678,13 +5699,19 @@ def _transaction_response(tx: StorePurchaseStockTransaction):
         elif tx.rate:
             received_rate = float(tx.rate)
 
+    tx_amount = (
+        round(float(tx.quantity) * float(tx.rate), 2)
+        if tx.quantity is not None and tx.rate is not None and float(tx.rate) > 0
+        else (round(float(tx.amount), 2) if tx.amount is not None else 0.0)
+    )
+
     return {
         "id": tx.id,
         "type": tx.transaction_type,
         "quantity": tx.quantity,
         "rate": tx.rate,
         "received_rate": received_rate,
-        "amount": tx.amount,
+        "amount": tx_amount,
         "date": tx.transaction_date,
         "vendor_name": tx.vendor_name,
         "reference_no": tx.reference_no,
@@ -5853,8 +5880,8 @@ def item_po_numbers(item_id: int, _: User = Depends(store_user), db: Session = D
             if rate and not po_map[num]["rate"]:
                 po_map[num]["rate"] = rate
 
-    # Source 3: item.reference_no fallback
-    if item.reference_no and item.reference_no not in po_map:
+    # Source 3: item.reference_no fallback (only if item has stock/received qty and no transaction-linked POs)
+    if item.reference_no and not po_map and (float(item.total_received_quantity or 0) > 0 or float(item.quantity or 0) > 0):
         po_map[item.reference_no] = {
             "po_number": item.reference_no,
             "vendor_name": item.vendor_name,
@@ -5863,32 +5890,6 @@ def item_po_numbers(item_id: int, _: User = Depends(store_user), db: Session = D
             "rate": float(item.rate or 0),
             "uom": item.uom,
         }
-
-    # Source 4: Direct PO line search by vendor + item description match
-    if item.vendor_name:
-        vendor_clean = item.vendor_name.strip().lower()
-        item_desc_clean = (item.stock_item or item.name or "").strip().lower()
-        try:
-            matching_orders = db.query(StorePurchaseOrder).filter(
-                func.lower(StorePurchaseOrder.supplier).contains(vendor_clean[:20])
-            ).all()
-            for po in matching_orders:
-                if po.order_number in po_map:
-                    continue
-                for line in (po.line_items or []):
-                    line_desc = (line.item_description or "").strip().lower()
-                    if item_desc_clean and (item_desc_clean in line_desc or line_desc in item_desc_clean):
-                        po_map[po.order_number] = {
-                            "po_number": po.order_number,
-                            "vendor_name": po.supplier,
-                            "date": str(po.created_at.date()) if getattr(po, "created_at", None) else None,
-                            "quantity": round(float(line.quantity or 0), 3),
-                            "rate": float(line.unit_rate or 0),
-                            "uom": line.uom or item.uom,
-                        }
-                        break
-        except Exception as e:
-            logger.warning(f"[PONumbers] PO line search failed for item {item_id}: {e}")
 
     return list(po_map.values())
 
