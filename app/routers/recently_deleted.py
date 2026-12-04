@@ -258,17 +258,25 @@ def restore_record(
         obj.permanent_delete_at = None
         db.flush()
         # Re-add inventory postings for each receipt line
+        from app.models.models import StorePurchaseItem
+        ref_no = obj.order.order_number if obj.order else (obj.cash_purchase_number or f"CP-{obj.id:04d}")
         for line in obj.lines:
             if (line.received_quantity or 0) > 0:
-                group_name, item_name = _inventory_group_and_item(db, line.item_description)
+                existing_inv = db.get(StorePurchaseItem, line.inventory_item_id) if getattr(line, "inventory_item_id", None) else None
+                if existing_inv:
+                    group_name = existing_inv.name
+                    item_name = existing_inv.stock_item or "General"
+                else:
+                    group_name, item_name = _inventory_group_and_item(db, line.item_description)
                 _record_receipt(
                     db, name=group_name, stock_item=item_name,
                     quantity=line.received_quantity, rate=line.unit_rate,
-                    vendor_name=obj.vendor_name, reference_no=obj.order.order_number,
+                    vendor_name=obj.vendor_name, reference_no=ref_no,
                     receipt_date=obj.invoice_date, uom=line.uom,
-                    user_name=user.name, receipt_line_id=line.id,
+                    user_name=user.name, existing_item=existing_inv, receipt_line_id=line.id,
                 )
-        _refresh_po_received_status(db, obj.order)
+        if obj.order:
+            _refresh_po_received_status(db, obj.order)
         db.commit()
         db.refresh(obj)
         log_activity(db, "Material Receipt Restored", "StorePurchaseOrder",

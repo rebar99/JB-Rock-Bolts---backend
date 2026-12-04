@@ -16,6 +16,10 @@ class AccessUpdate(BaseModel):
     hr: str = "none"
     is_super_admin: bool = False
 
+
+class UserNameUpdate(BaseModel):
+    name: str
+
 def access_map(user: User) -> Dict[str, str]:
     # Super Admin always has admin access to all applications
     if user.is_super_admin:
@@ -90,6 +94,26 @@ def update_access(user_id: int, payload: AccessUpdate, actor: User = Depends(req
         db.query(ApplicationAccess).filter_by(user_id=user.id, application_id=apps["hr"].id).delete()
     user.is_super_admin = payload.is_super_admin
     db.commit(); db.refresh(user)
+    return serialize_user(user)
+
+
+@router.patch("/users/{user_id}/name")
+def update_user_name(user_id: int, payload: UserNameUpdate, actor: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+    new_name = (payload.name or "").strip()
+    if not new_name:
+        raise HTTPException(status_code=422, detail="User name is required.")
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    user.name = new_name
+    db.query(StorePurchaseOrderApproval).filter(StorePurchaseOrderApproval.approver_id == user.id).update(
+        {"approver_name": new_name}, synchronize_session=False
+    )
+    db.query(StorePurchaseOrderApproval).filter(StorePurchaseOrderApproval.next_approver_id == user.id).update(
+        {"next_approver_name": new_name}, synchronize_session=False
+    )
+    db.commit()
+    db.refresh(user)
     return serialize_user(user)
 
 

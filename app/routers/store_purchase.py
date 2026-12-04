@@ -2244,6 +2244,32 @@ class MaterialReceiptPayload(BaseModel):
     lines: list[MaterialReceiptLinePayload] = Field(min_length=1)
 
 
+class CashPurchaseLinePayload(BaseModel):
+    inventory_item_id: Optional[int] = None
+    item_description: str = Field(min_length=1, max_length=500)
+    uom: str = Field(default="Nos", max_length=50)
+    received_quantity: float = Field(gt=0)
+    unit_rate: float = Field(ge=0)
+    gst_rate: float = Field(default=0, ge=0)
+    freight_amount: float = Field(default=0, ge=0)
+
+
+class CashPurchasePayload(BaseModel):
+    vendor_name: str = Field(min_length=1, max_length=200)
+    vendor_gst: Optional[str] = Field(default=None, max_length=50)
+    challan_number: Optional[str] = Field(default=None, max_length=150)
+    invoice_number: str = Field(min_length=1, max_length=150)
+    invoice_date: date
+    payment_terms: Optional[str] = Field(default=None, max_length=150)
+    payment_due_date: Optional[date] = None
+    bill_file_url: Optional[str] = None
+    payment_responsibility_status: str = Field(default="Payment To Be Done", max_length=40)
+    payment_done_by: Optional[str] = Field(default=None, max_length=150)
+    payment_responsible_person: Optional[str] = Field(default=None, max_length=150)
+    remarks: Optional[str] = None
+    lines: list[CashPurchaseLinePayload] = Field(min_length=1)
+
+
 
 
 
@@ -7907,37 +7933,10 @@ def create_material_receipt(payload: MaterialReceiptPayload, user: User = Depend
 
 
     if existing_invoice:
-
-
-
-
-
-
-
+        ref_label = existing_invoice.order.order_number if existing_invoice.order else (existing_invoice.cash_purchase_number or "Cash Purchase")
         raise HTTPException(
-
-
-
-
-
-
-
             status_code=409,
-
-
-
-
-
-
-
-            detail=f"Invoice number '{invoice_number}' is already used in Material Received ({existing_invoice.order.order_number}).",
-
-
-
-
-
-
-
+            detail=f"Invoice number '{invoice_number}' is already used in Material Received ({ref_label}).",
         )
 
 
@@ -8521,12 +8520,385 @@ def delete_material_receipt(receipt_id: int, user: User = Depends(store_admin), 
     receipt.deleted_at = now
     receipt.deleted_by = user.name
     receipt.permanent_delete_at = now + timedelta(hours=24)
-    _refresh_po_received_status(db, receipt.order)
+    if receipt.order:
+        _refresh_po_received_status(db, receipt.order)
     db.commit()
-    log_activity(db, "Material Receipt Deleted", "StorePurchaseOrder",
+    entity_type = "StoreCashPurchase" if getattr(receipt, "is_cash_purchase", False) else "StorePurchaseOrder"
+    log_activity(db, "Material Receipt Deleted", entity_type,
         f"Material Receipt (Invoice: {receipt.invoice_number}) soft-deleted. Will be purged in 24 hours.",
-        user.name, receipt.order_id, entity_name=receipt.invoice_number, workspace="Store")
+        user.name, receipt.order_id or receipt.id, entity_name=receipt.invoice_number, workspace="Store")
     return {"message": "Material receipt moved to Recently Deleted. It will be permanently removed after 24 hours."}
+
+
+CASH_PURCHASE_LIMIT = 10000.0
+
+
+def _next_cash_purchase_number(db: Session) -> str:
+    existing = (
+        db.query(StorePurchaseMaterialReceipt.cash_purchase_number)
+        .filter(StorePurchaseMaterialReceipt.is_cash_purchase == True)
+        .all()
+    )
+    max_num = 0
+    for (cp_num,) in existing:
+        if cp_num:
+            m = re.search(r"(\d+)$", str(cp_num))
+            if m:
+                max_num = max(max_num, int(m.group(1)))
+    return f"CP-{max_num + 1:04d}"
+
+
+def _reverse_receipt_inventory(db: Session, receipt: StorePurchaseMaterialReceipt) -> set[int]:
+    receipt_line_ids = [line.id for line in receipt.lines]
+    affected_item_ids: set[int] = set()
+    if not receipt_line_ids:
+        return affected_item_ids
+
+    from datetime import date as _date
+    txs = db.query(StorePurchaseStockTransaction).filter(
+        StorePurchaseStockTransaction.receipt_line_id.in_(receipt_line_ids)
+    ).all()
+
+    for tx in txs:
+        affected_item_ids.add(tx.item_id)
+        item = db.get(StorePurchaseItem, tx.item_id)
+        if item:
+            qty = float(tx.quantity or 0)
+            item.quantity = max(0.0, float(item.quantity or 0) - qty)
+            item.total_received_quantity = max(0.0, float(item.total_received_quantity or 0) - qty)
+            if tx.transaction_date:
+                td = tx.transaction_date if isinstance(tx.transaction_date, _date) else tx.transaction_date.date()
+                today = _date.today()
+                if td.year == today.year and td.month == today.month:
+                    item.current_month_quantity = max(0.0, float(item.current_month_quantity or 0) - qty)
+            item.status = _calculate_status(
+                item.quantity,
+                getattr(item, "out_of_stock_limit", 0.0),
+                getattr(item, "reorder_level", 0.0),
+            )
+
+        stock_items = db.query(StorePurchaseStockItem).filter(
+            StorePurchaseStockItem.material_id == tx.item_id
+        ).all()
+        if len(stock_items) == 1:
+            si = stock_items[0]
+            si.total_received_quantity = max(0.0, float(si.total_received_quantity or 0) - float(tx.quantity or 0))
+            si.available_quantity = max(0.0, float(si.available_quantity or 0) - float(tx.quantity or 0))
+        elif len(stock_items) > 1:
+            matched_line = next((ln for ln in receipt.lines if ln.id == tx.receipt_line_id), None)
+            if matched_line:
+                norm_name = (matched_line.item_description or "").strip().lower()
+                for si in stock_items:
+                    if (si.name or "").strip().lower() == norm_name:
+                        si.total_received_quantity = max(0.0, float(si.total_received_quantity or 0) - float(tx.quantity or 0))
+                        si.available_quantity = max(0.0, float(si.available_quantity or 0) - float(tx.quantity or 0))
+                        break
+
+        tx.receipt_line_id = None
+        db.flush()
+        db.delete(tx)
+
+    db.flush()
+    return affected_item_ids
+
+
+def _validate_and_compute_cash_purchase(payload: CashPurchasePayload):
+    vendor_name = (payload.vendor_name or "").strip()
+    if not vendor_name:
+        raise HTTPException(status_code=422, detail="Vendor Name is required.")
+
+    invoice_number = (payload.invoice_number or "").strip()
+    if not invoice_number:
+        raise HTTPException(status_code=422, detail="Invoice number is required.")
+
+    resp_status = (payload.payment_responsibility_status or "").strip()
+    if resp_status not in {"Payment To Be Done", "Payment Done"}:
+        raise HTTPException(status_code=422, detail="Payment Status / Responsibility must be 'Payment To Be Done' or 'Payment Done'.")
+
+    payment_done_by = (payload.payment_done_by or "").strip() or None
+    payment_responsible_person = (payload.payment_responsible_person or "").strip() or None
+
+    if resp_status == "Payment To Be Done" and not payment_responsible_person:
+        raise HTTPException(status_code=422, detail="Payment Responsible Person is required when payment is pending.")
+    if resp_status == "Payment Done" and not payment_done_by:
+        raise HTTPException(status_code=422, detail="Payment Done By is required when payment is done.")
+
+    computed_lines = []
+    total_freight = 0.0
+    grand_total = 0.0
+
+    for line in payload.lines:
+        desc = (line.item_description or "").strip()
+        if not desc:
+            raise HTTPException(status_code=422, detail="Item Name is required for every row.")
+        qty = float(line.received_quantity or 0)
+        rate = float(line.unit_rate or 0)
+        gst_rate = float(line.gst_rate or 0)
+        freight_amt = round(float(line.freight_amount or 0), 2)
+        amount = round(qty * rate, 2)
+        gst_amt = round((amount + freight_amt) * gst_rate / 100.0, 2)
+        line_total = round(amount + freight_amt + gst_amt, 2)
+
+        total_freight = round(total_freight + freight_amt, 2)
+        grand_total = round(grand_total + line_total, 2)
+
+        computed_lines.append({
+            "inventory_item_id": line.inventory_item_id,
+            "item_description": desc,
+            "uom": (line.uom or "Nos").strip() or "Nos",
+            "received_quantity": qty,
+            "unit_rate": rate,
+            "amount": amount,
+            "gst_rate": gst_rate,
+            "gst_amount": gst_amt,
+            "freight_amount": freight_amt,
+            "line_total": line_total,
+        })
+
+    if grand_total > CASH_PURCHASE_LIMIT:
+        raise HTTPException(status_code=422, detail="Cash Purchase limit is ₹10,000 only.")
+
+    return {
+        "vendor_name": vendor_name,
+        "invoice_number": invoice_number,
+        "resp_status": resp_status,
+        "payment_done_by": payment_done_by,
+        "payment_responsible_person": payment_responsible_person,
+        "computed_lines": computed_lines,
+        "total_freight": total_freight,
+        "grand_total": grand_total,
+    }
+
+
+def _post_cash_purchase_lines_to_inventory(
+    db: Session,
+    receipt: StorePurchaseMaterialReceipt,
+    receipt_lines: list[StorePurchaseMaterialReceiptLine],
+    user_name: str,
+) -> set[int]:
+    affected_item_ids: set[int] = set()
+    ref_no = receipt.cash_purchase_number or f"CP-{receipt.id:04d}"
+
+    for line in receipt_lines:
+        existing_inv = db.get(StorePurchaseItem, line.inventory_item_id) if line.inventory_item_id else None
+        if existing_inv:
+            group_name = existing_inv.name
+            item_name = existing_inv.stock_item or "General"
+        else:
+            group_name, item_name = _inventory_group_and_item(db, line.item_description)
+
+        rec_item = _record_receipt(
+            db,
+            name=group_name,
+            stock_item=item_name,
+            quantity=line.received_quantity,
+            rate=line.unit_rate,
+            vendor_name=receipt.vendor_name,
+            reference_no=ref_no,
+            receipt_date=receipt.invoice_date,
+            uom=line.uom,
+            user_name=user_name,
+            existing_item=existing_inv,
+            receipt_line_id=line.id,
+        )
+        if rec_item:
+            affected_item_ids.add(rec_item.id)
+
+    db.flush()
+    for aff_id in affected_item_ids:
+        _recalculate_item_weighted_average(db, aff_id)
+    return affected_item_ids
+
+
+@router.post("/cash-purchases")
+def create_cash_purchase(payload: CashPurchasePayload, user: User = Depends(store_admin), db: Session = Depends(get_db)):
+    data = _validate_and_compute_cash_purchase(payload)
+
+    existing_invoice = db.query(StorePurchaseMaterialReceipt).filter(
+        func.lower(func.trim(StorePurchaseMaterialReceipt.invoice_number)) == data["invoice_number"].lower(),
+        StorePurchaseMaterialReceipt.is_deleted == False,
+    ).first()
+    if existing_invoice:
+        ref_label = existing_invoice.order.order_number if existing_invoice.order else (existing_invoice.cash_purchase_number or "Cash Purchase")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Invoice number '{data['invoice_number']}' is already used in Material Received ({ref_label}).",
+        )
+
+    due_date = payload.payment_due_date
+    if not due_date and payload.invoice_date and payload.payment_terms:
+        due_date = calculate_payment_due_date(payload.invoice_date, payload.payment_terms)
+
+    if data["resp_status"] == "Payment Done":
+        payment_status = "Paid"
+        amount_paid = data["grand_total"]
+        payment_date = payload.invoice_date
+    else:
+        payment_status = compute_payment_status(due_date, 0.0, data["grand_total"])
+        amount_paid = 0.0
+        payment_date = None
+
+    cp_number = _next_cash_purchase_number(db)
+
+    receipt = StorePurchaseMaterialReceipt(
+        order_id=None,
+        is_cash_purchase=True,
+        cash_purchase_number=cp_number,
+        invoice_date=payload.invoice_date,
+        invoice_number=data["invoice_number"],
+        challan_number=(payload.challan_number or "").strip() or None,
+        vendor_gst=(payload.vendor_gst or "").strip() or None,
+        freight_charge=data["total_freight"],
+        bill_file_url=payload.bill_file_url,
+        vendor_name=data["vendor_name"],
+        remarks=payload.remarks,
+        created_by=user.name,
+        payment_status=payment_status,
+        amount_paid=amount_paid,
+        payment_date=payment_date,
+        payment_due_date=due_date,
+        payment_terms=(payload.payment_terms or "").strip() or None,
+        payment_responsibility_status=data["resp_status"],
+        payment_done_by=data["payment_done_by"],
+        payment_responsible_person=data["payment_responsible_person"],
+    )
+    db.add(receipt)
+    db.flush()
+
+    receipt_lines = [
+        StorePurchaseMaterialReceiptLine(
+            receipt_id=receipt.id,
+            line_number=idx,
+            inventory_item_id=ln["inventory_item_id"],
+            item_description=ln["item_description"],
+            ordered_quantity=ln["received_quantity"],
+            received_quantity=ln["received_quantity"],
+            uom=ln["uom"],
+            unit_rate=ln["unit_rate"],
+            amount=ln["amount"],
+            gst_rate=ln["gst_rate"],
+            gst_amount=ln["gst_amount"],
+            freight_amount=ln["freight_amount"],
+            line_total=ln["line_total"],
+        )
+        for idx, ln in enumerate(data["computed_lines"], start=1)
+    ]
+    db.add_all(receipt_lines)
+    db.flush()
+
+    _post_cash_purchase_lines_to_inventory(db, receipt, receipt_lines, user.name)
+
+    db.commit()
+    db.refresh(receipt)
+
+    log_activity(
+        db,
+        "Cash Purchase Created",
+        "StoreCashPurchase",
+        f"Cash Purchase {cp_number} created for {data['vendor_name']} (Invoice: {data['invoice_number']}, Total: ₹{data['grand_total']:,.2f}).",
+        user.name,
+        entity_id=receipt.id,
+        entity_name=cp_number,
+        workspace="Store",
+    )
+    return _material_receipt_response(receipt)
+
+
+@router.put("/cash-purchases/{receipt_id}")
+def update_cash_purchase(receipt_id: int, payload: CashPurchasePayload, user: User = Depends(store_admin), db: Session = Depends(get_db)):
+    receipt = db.get(StorePurchaseMaterialReceipt, receipt_id)
+    if not receipt or not getattr(receipt, "is_cash_purchase", False):
+        raise HTTPException(status_code=404, detail="Cash Purchase record not found.")
+
+    data = _validate_and_compute_cash_purchase(payload)
+
+    existing_invoice = db.query(StorePurchaseMaterialReceipt).filter(
+        func.lower(func.trim(StorePurchaseMaterialReceipt.invoice_number)) == data["invoice_number"].lower(),
+        StorePurchaseMaterialReceipt.id != receipt.id,
+        StorePurchaseMaterialReceipt.is_deleted == False,
+    ).first()
+    if existing_invoice:
+        ref_label = existing_invoice.order.order_number if existing_invoice.order else (existing_invoice.cash_purchase_number or "Cash Purchase")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Invoice number '{data['invoice_number']}' is already used in Material Received ({ref_label}).",
+        )
+
+    affected_item_ids = _reverse_receipt_inventory(db, receipt)
+    db.query(StorePurchaseMaterialReceiptLine).filter_by(receipt_id=receipt.id).delete(synchronize_session=False)
+    db.flush()
+
+    due_date = payload.payment_due_date
+    if not due_date and payload.invoice_date and payload.payment_terms:
+        due_date = calculate_payment_due_date(payload.invoice_date, payload.payment_terms)
+
+    if data["resp_status"] == "Payment Done":
+        payment_status = "Paid"
+        amount_paid = data["grand_total"]
+        payment_date = receipt.payment_date or payload.invoice_date
+    else:
+        amount_paid = 0.0
+        payment_date = None
+        payment_status = compute_payment_status(due_date, 0.0, data["grand_total"])
+
+    receipt.vendor_name = data["vendor_name"]
+    receipt.vendor_gst = (payload.vendor_gst or "").strip() or None
+    receipt.challan_number = (payload.challan_number or "").strip() or None
+    receipt.invoice_number = data["invoice_number"]
+    receipt.invoice_date = payload.invoice_date
+    receipt.payment_terms = (payload.payment_terms or "").strip() or None
+    receipt.payment_due_date = due_date
+    receipt.freight_charge = data["total_freight"]
+    receipt.bill_file_url = payload.bill_file_url
+    receipt.remarks = payload.remarks
+    receipt.payment_responsibility_status = data["resp_status"]
+    receipt.payment_done_by = data["payment_done_by"]
+    receipt.payment_responsible_person = data["payment_responsible_person"]
+    receipt.payment_status = payment_status
+    receipt.amount_paid = amount_paid
+    receipt.payment_date = payment_date
+    receipt.updated_by = user.name
+    receipt.updated_at = datetime.utcnow()
+
+    new_lines = [
+        StorePurchaseMaterialReceiptLine(
+            receipt_id=receipt.id,
+            line_number=idx,
+            inventory_item_id=ln["inventory_item_id"],
+            item_description=ln["item_description"],
+            ordered_quantity=ln["received_quantity"],
+            received_quantity=ln["received_quantity"],
+            uom=ln["uom"],
+            unit_rate=ln["unit_rate"],
+            amount=ln["amount"],
+            gst_rate=ln["gst_rate"],
+            gst_amount=ln["gst_amount"],
+            freight_amount=ln["freight_amount"],
+            line_total=ln["line_total"],
+        )
+        for idx, ln in enumerate(data["computed_lines"], start=1)
+    ]
+    db.add_all(new_lines)
+    db.flush()
+
+    new_affected = _post_cash_purchase_lines_to_inventory(db, receipt, new_lines, user.name)
+    for aff_id in (affected_item_ids - new_affected):
+        _recalculate_item_weighted_average(db, aff_id)
+
+    db.commit()
+    db.refresh(receipt)
+
+    log_activity(
+        db,
+        "Cash Purchase Updated",
+        "StoreCashPurchase",
+        f"Cash Purchase {receipt.cash_purchase_number} updated (Invoice: {data['invoice_number']}, Total: ₹{data['grand_total']:,.2f}).",
+        user.name,
+        entity_id=receipt.id,
+        entity_name=receipt.cash_purchase_number or data["invoice_number"],
+        workspace="Store",
+    )
+    return _material_receipt_response(receipt)
 
 
 
@@ -10232,7 +10604,8 @@ def _order_response(order: StorePurchaseOrder, db=None):
 
 
 
-            "workflow_role": approval.workflow_role, "signature_url": approval.signature_url} for approval in order.approvals
+            "workflow_role": approval.workflow_role, "signature_url": approval.signature_url,
+            "next_approver_name": getattr(approval, "next_approver_name", None)} for approval in order.approvals
 
 
 
@@ -10495,79 +10868,53 @@ def _order_response(order: StorePurchaseOrder, db=None):
 
 
 def _material_receipt_response(receipt: StorePurchaseMaterialReceipt):
-
-
-
-
-
-
-
-    detail = receipt.order.details
-
-
-
-
-
-
-
+    is_cash = bool(getattr(receipt, "is_cash_purchase", False))
+    detail = receipt.order.details if receipt.order else None
     taxable_amount = round(sum((line.amount or 0) for line in receipt.lines), 2)
 
+    if is_cash:
+        freight_charge = round(sum(float(getattr(line, "freight_amount", 0) or 0) for line in receipt.lines), 2)
+        gst_amount = round(sum(float(getattr(line, "gst_amount", 0) or 0) for line in receipt.lines), 2)
+        gst_rate = 0
+        invoice_total = round(taxable_amount + freight_charge + gst_amount, 2)
+    else:
+        gst_rate = detail.gst_rate if detail else 0
+        freight_charge = round(receipt.freight_charge or 0, 2)
+        # Freight is added to the received goods value first; GST is then
+        # calculated on that receipt total, matching the Material Received form.
+        gst_amount = round((taxable_amount + freight_charge) * gst_rate / 100, 2)
+        invoice_total = round(taxable_amount + freight_charge + gst_amount, 2)
 
-
-
-
-
-
-    gst_rate = detail.gst_rate if detail else 0
-
-
-
-
-
-
-
-    freight_charge = round(receipt.freight_charge or 0, 2)
-
-
-
-
-
-
-
-    # Freight is added to the received goods value first; GST is then
-
-
-
-
-
-
-
-    # calculated on that receipt total, matching the Material Received form.
-
-
-
-
-
-
-
-    gst_amount = round((taxable_amount + freight_charge) * gst_rate / 100, 2)
-    invoice_total = round(taxable_amount + freight_charge + gst_amount, 2)
     amount_paid = round(receipt.amount_paid or 0, 2)
     pending_amount = max(0.0, round(invoice_total - amount_paid, 2))
 
+    payment_terms_str = (detail.payment_terms if detail else None) or getattr(receipt, "payment_terms", None)
     due_date = receipt.payment_due_date
-    if due_date is None and receipt.invoice_date and detail and detail.payment_terms:
-        due_date = calculate_payment_due_date(receipt.invoice_date, detail.payment_terms)
+    if due_date is None and receipt.invoice_date and payment_terms_str:
+        due_date = calculate_payment_due_date(receipt.invoice_date, payment_terms_str)
 
     computed_status = compute_payment_status(due_date, amount_paid, invoice_total, receipt.payment_status)
     today = date.today()
     is_overdue = bool(due_date and due_date < today and pending_amount > 0)
     days_overdue = max(0, (today - due_date).days) if is_overdue else 0
     days_remaining = max(0, (due_date - today).days) if (due_date and due_date >= today and pending_amount > 0) else 0
-    payment_terms_days = parse_payment_terms_days(detail.payment_terms) if detail else None
+    payment_terms_days = parse_payment_terms_days(payment_terms_str) if payment_terms_str else None
+
+    order_number = (
+        receipt.order.order_number
+        if receipt.order
+        else (getattr(receipt, "cash_purchase_number", None) or f"CP-{receipt.id:04d}")
+    )
 
     return {
-        "id": receipt.id, "order_id": receipt.order_id, "order_number": receipt.order.order_number,
+        "id": receipt.id, "order_id": receipt.order_id, "order_number": order_number,
+        "is_cash_purchase": is_cash,
+        "cash_purchase_number": getattr(receipt, "cash_purchase_number", None),
+        "challan_number": getattr(receipt, "challan_number", None),
+        "vendor_gst": getattr(receipt, "vendor_gst", None),
+        "payment_responsibility_status": getattr(receipt, "payment_responsibility_status", None),
+        "payment_done_by": getattr(receipt, "payment_done_by", None),
+        "payment_responsible_person": getattr(receipt, "payment_responsible_person", None),
         "company": (receipt.order.company if receipt.order else None) or "RE-Bar Couplers India Private Limited",
         "vendor_name": receipt.vendor_name, "reference": receipt.reference, "vendor_code": receipt.vendor_code,
         "invoice_date": receipt.invoice_date, "invoice_number": receipt.invoice_number,
@@ -10578,7 +10925,7 @@ def _material_receipt_response(receipt: StorePurchaseMaterialReceipt):
         "amount_paid": amount_paid,
         "pending_amount": pending_amount,
         "payment_due_date": due_date,
-        "payment_terms": detail.payment_terms if detail else None,
+        "payment_terms": payment_terms_str,
         "payment_terms_days": payment_terms_days,
         "is_overdue": is_overdue,
         "days_overdue": days_overdue,
@@ -10587,35 +10934,26 @@ def _material_receipt_response(receipt: StorePurchaseMaterialReceipt):
         "payment_reference": receipt.payment_reference,
         "gst_rate": gst_rate, "taxable_amount": taxable_amount, "freight_charge": freight_charge, "gst_amount": gst_amount,
         "invoice_total": invoice_total,
-
-
-
-
-
-
-
         "lines": [
             {
                 "id": line.id,
                 "line_number": line.line_number,
+                "inventory_item_id": getattr(line, "inventory_item_id", None),
                 "item_description": line.item_description,
                 "ordered_quantity": line.ordered_quantity,
                 "received_quantity": line.received_quantity,
                 "uom": line.uom,
                 "unit_rate": line.unit_rate,
                 "amount": line.amount,
+                "gst_rate": float(getattr(line, "gst_rate", 0) or 0),
+                "gst_amount": float(getattr(line, "gst_amount", 0) or 0),
+                "freight_amount": float(getattr(line, "freight_amount", 0) or 0),
+                "line_total": float(getattr(line, "line_total", 0) or 0) if is_cash else line.amount,
                 "manual_meter_quantity": getattr(line, "manual_meter_quantity", None),
                 "is_meter_entry": bool(getattr(line, "is_meter_entry", False)),
             }
             for line in receipt.lines
         ],
-
-
-
-
-
-
-
     }
 
 
@@ -10697,13 +11035,7 @@ class StoreVendorPayload(BaseModel):
 
 
     uoms_supplied: list[str] | str | None = None
-
-
-
-
-
-
-
+    vendor_type: str | None = "approved"
     status: str = "Active"
 
 
@@ -10853,13 +11185,7 @@ def _serialize_vendor(v: StoreVendor):
 
 
         "uoms_supplied": _parse_json_list(v.uoms_supplied),
-
-
-
-
-
-
-
+        "vendor_type": getattr(v, "vendor_type", "approved") or "approved",
         "status": v.status or "Active",
 
 
@@ -11671,13 +11997,7 @@ def create_vendor(payload: StoreVendorPayload, db: Session = Depends(get_db), us
 
 
         uoms_supplied=json.dumps(payload.uoms_supplied) if isinstance(payload.uoms_supplied, list) else (payload.uoms_supplied or None),
-
-
-
-
-
-
-
+        vendor_type=(payload.vendor_type or "approved").strip() or "approved",
         status=payload.status or "Active",
 
 
@@ -11902,14 +12222,10 @@ def update_vendor(vendor_id: int, payload: StoreVendorPayload, db: Session = Dep
 
 
 
+    if payload.vendor_type:
+        vendor.vendor_type = payload.vendor_type.strip()
+
     if payload.status:
-
-
-
-
-
-
-
         vendor.status = payload.status
 
 

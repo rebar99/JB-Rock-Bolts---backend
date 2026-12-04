@@ -562,13 +562,26 @@ async def lifespan(app: FastAPI):
                     except Exception:
                         pass
 
-            # Soft-delete columns and payment_due_date for store_purchase_material_receipts
+            # Soft-delete columns, payment_due_date, and Cash Purchase columns for store_purchase_material_receipts
+            try:
+                conn.execute(text("ALTER TABLE store_purchase_material_receipts MODIFY COLUMN order_id INT NULL"))
+            except Exception:
+                pass
+
             for col, dtype in [
                 ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("deleted_at", "DATETIME NULL"),
                 ("deleted_by", "VARCHAR(100) NULL"),
                 ("permanent_delete_at", "DATETIME NULL"),
                 ("payment_due_date", "DATE NULL"),
+                ("is_cash_purchase", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("cash_purchase_number", "VARCHAR(50) NULL"),
+                ("challan_number", "VARCHAR(150) NULL"),
+                ("vendor_gst", "VARCHAR(50) NULL"),
+                ("payment_terms", "VARCHAR(150) NULL"),
+                ("payment_responsibility_status", "VARCHAR(40) NULL"),
+                ("payment_done_by", "VARCHAR(150) NULL"),
+                ("payment_responsible_person", "VARCHAR(150) NULL"),
             ]:
                 try:
                     conn.execute(text(f"SELECT {col} FROM store_purchase_material_receipts LIMIT 1"))
@@ -577,6 +590,29 @@ async def lifespan(app: FastAPI):
                         conn.execute(text(f"ALTER TABLE store_purchase_material_receipts ADD COLUMN {col} {dtype}"))
                     except Exception:
                         pass
+
+            for col, dtype in [
+                ("inventory_item_id", "INT NULL"),
+                ("gst_rate", "FLOAT NOT NULL DEFAULT 0"),
+                ("gst_amount", "FLOAT NOT NULL DEFAULT 0"),
+                ("freight_amount", "FLOAT NOT NULL DEFAULT 0"),
+                ("line_total", "FLOAT NOT NULL DEFAULT 0"),
+            ]:
+                try:
+                    conn.execute(text(f"SELECT {col} FROM store_purchase_material_receipt_lines LIMIT 1"))
+                except Exception:
+                    try:
+                        conn.execute(text(f"ALTER TABLE store_purchase_material_receipt_lines ADD COLUMN {col} {dtype}"))
+                    except Exception:
+                        pass
+
+            try:
+                conn.execute(text("SELECT vendor_type FROM store_vendors LIMIT 1"))
+            except Exception:
+                try:
+                    conn.execute(text("ALTER TABLE store_vendors ADD COLUMN vendor_type VARCHAR(30) NOT NULL DEFAULT 'approved'"))
+                except Exception:
+                    pass
 
             # ── PO Approval Level signature columns ─────────────────────────────
             for col, dtype in [
