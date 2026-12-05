@@ -1772,111 +1772,53 @@ def _record_receipt(db: Session, *, name: str, quantity: float, rate: float, ven
 
 
 
+def _validate_variance_and_final_qty(item_description: str, ordered_qty: float, received_qty: float, variance_qty: Optional[float]) -> float:
+    """Validate ±5% variance against ordered_qty and return final adjusted inventory quantity."""
+    var_val = float(variance_qty) if variance_qty is not None else 0.0
+    if variance_qty is not None and var_val != 0.0:
+        max_var = round(float(ordered_qty) * 0.05, 4)
+        if abs(var_val) > max_var + 1e-6:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Variance for '{item_description}' cannot exceed ±5% of ordered quantity (±{max_var:g}).",
+            )
+    final_qty = round(float(received_qty) + var_val, 4)
+    if final_qty < 0:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Final inventory quantity (Received + Variance) cannot be negative for '{item_description}'.",
+        )
+    return final_qty
+
+
 def _refresh_po_received_status(db: Session, order: StorePurchaseOrder):
-
-
-
-
-
-
-
-    """Close a PO only after every ordered item is fully received across all receipts."""
-
-
-
-
-
-
-
+    """Close a PO after every ordered item is fully received or closed within ±5% variance tolerance."""
     received_rows = (
-
-
-
-
-
-
-
-        db.query(StorePurchaseMaterialReceiptLine.item_description, func.sum(StorePurchaseMaterialReceiptLine.received_quantity))
-
-
-
-
-
-
-
+        db.query(
+            StorePurchaseMaterialReceiptLine.item_description,
+            func.sum(StorePurchaseMaterialReceiptLine.received_quantity),
+            func.count(StorePurchaseMaterialReceiptLine.variance_quantity),
+        )
         .join(StorePurchaseMaterialReceipt, StorePurchaseMaterialReceiptLine.receipt_id == StorePurchaseMaterialReceipt.id)
-
-
-
-
-
-
-
         .filter(StorePurchaseMaterialReceipt.order_id == order.id, StorePurchaseMaterialReceipt.is_deleted == False)
-
-
-
-
-
-
-
         .group_by(StorePurchaseMaterialReceiptLine.item_description)
-
-
-
-
-
-
-
         .all()
-
-
-
-
-
-
-
     )
 
+    received_by_item = {str(name).strip().lower(): float(quantity or 0) for name, quantity, _ in received_rows}
+    has_variance_by_item = {str(name).strip().lower(): int(var_cnt or 0) > 0 for name, _, var_cnt in received_rows}
 
+    def _is_line_closed(line) -> bool:
+        key = line.item_description.strip().lower()
+        ordered_qty = float(line.quantity or 0)
+        rec_qty = received_by_item.get(key, 0.0)
+        if rec_qty >= ordered_qty - 1e-6:
+            return True
+        if has_variance_by_item.get(key, False) and ordered_qty > 0 and rec_qty >= (ordered_qty * 0.95) - 1e-6:
+            return True
+        return False
 
-
-
-
-
-    received_by_item = {str(name).strip().lower(): float(quantity or 0) for name, quantity in received_rows}
-
-
-
-
-
-
-
-    fully_received = bool(order.line_items) and all(
-
-
-
-
-
-
-
-        received_by_item.get(line.item_description.strip().lower(), 0) >= float(line.quantity or 0)
-
-
-
-
-
-
-
-        for line in order.line_items
-
-
-
-
-
-
-
-    )
+    fully_received = bool(order.line_items) and all(_is_line_closed(line) for line in order.line_items)
 
 
 
@@ -2204,6 +2146,7 @@ class MaterialReceiptLinePayload(BaseModel):
     item_description: str = Field(min_length=1, max_length=500)
     ordered_quantity: float = Field(ge=0)
     received_quantity: float = Field(ge=0)
+    variance_quantity: Optional[float] = Field(default=None)
     uom: str = Field(default="Nos", max_length=50)
     unit_rate: float = Field(default=0, ge=0)
     manual_meter_quantity: Optional[float] = Field(default=None, ge=0)
@@ -5988,78 +5931,18 @@ def all_transactions(_: User = Depends(store_user), db: Session = Depends(get_db
 
 
 
-    txs = (db.query(StorePurchaseStockTransaction, StorePurchaseItem.name)
-
-
-
-
-
-
-
+    txs = (db.query(StorePurchaseStockTransaction, StorePurchaseItem.name, StorePurchaseItem.stock_item)
            .join(StorePurchaseItem, StorePurchaseStockTransaction.item_id == StorePurchaseItem.id)
-
-
-
-
-
-
-
            .order_by(StorePurchaseStockTransaction.transaction_date.desc(), StorePurchaseStockTransaction.id.desc())
-
-
-
-
-
-
-
            .all())
 
-
-
-
-
-
-
     result = []
-
-
-
-
-
-
-
-    for tx, item_name in txs:
-
-
-
-
-
-
-
+    for tx, group_name, stock_item in txs:
         row = _transaction_response(tx)
-
-
-
-
-
-
-
-        row["item_name"] = item_name
-
-
-
-
-
-
-
+        row["group_name"] = group_name
+        row["stock_item"] = stock_item
+        row["item_name"] = (stock_item or "").strip() or group_name
         row["item_id"] = tx.item_id
-
-
-
-
-
-
-
         result.append(row)
 
 
@@ -8156,14 +8039,14 @@ def create_material_receipt(payload: MaterialReceiptPayload, user: User = Depend
 
 
         if line.received_quantity > remaining_quantity:
-
-
-
-
-
-
-
             raise HTTPException(status_code=422, detail=f"Received quantity for '{line.item_description}' cannot exceed remaining PO quantity ({remaining_quantity:g}).")
+
+        _validate_variance_and_final_qty(
+            line.item_description,
+            ordered_quantity,
+            line.received_quantity,
+            getattr(line, "variance_quantity", None),
+        )
 
 
 
@@ -8200,29 +8083,36 @@ def create_material_receipt(payload: MaterialReceiptPayload, user: User = Depend
 
 
 
-    receipt_lines = [
-        StorePurchaseMaterialReceiptLine(
-            receipt_id=receipt.id,
-            line_number=index,
-            item_description=line.item_description.strip(),
-            ordered_quantity=ordered_by_item[line.item_description.strip().lower()],
-            received_quantity=line.received_quantity,
-            uom=line.uom.strip() or "Nos",
-            unit_rate=line.unit_rate,
-            amount=round(line.received_quantity * line.unit_rate, 2),
-            manual_meter_quantity=line.manual_meter_quantity if (line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0) else None,
-            is_meter_entry=bool(line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0),
+    receipt_lines = []
+    for index, line in enumerate(accepted_lines, start=1):
+        ordered_qty = ordered_by_item[line.item_description.strip().lower()]
+        var_val = getattr(line, "variance_quantity", None)
+        final_qty = _validate_variance_and_final_qty(line.item_description, ordered_qty, line.received_quantity, var_val)
+        receipt_lines.append(
+            StorePurchaseMaterialReceiptLine(
+                receipt_id=receipt.id,
+                line_number=index,
+                item_description=line.item_description.strip(),
+                ordered_quantity=ordered_qty,
+                received_quantity=line.received_quantity,
+                variance_quantity=float(var_val) if var_val is not None else None,
+                uom=line.uom.strip() or "Nos",
+                unit_rate=line.unit_rate,
+                amount=round(final_qty * line.unit_rate, 2),
+                manual_meter_quantity=line.manual_meter_quantity if (line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0) else None,
+                is_meter_entry=bool(line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0),
+            )
         )
-        for index, line in enumerate(accepted_lines, start=1)
-    ]
     db.add_all(receipt_lines)
     db.flush()
 
     for line in receipt_lines:
         group_name, item_name = _inventory_group_and_item(db, line.item_description)
+        var_val = float(line.variance_quantity) if line.variance_quantity is not None else 0.0
+        final_qty = max(0.0, round(float(line.received_quantity or 0) + var_val, 4))
         if line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0:
             meter_qty = float(line.manual_meter_quantity)
-            line_amt = round(line.received_quantity * line.unit_rate, 2)
+            line_amt = round(final_qty * line.unit_rate, 2)
             meter_rate = round(line_amt / meter_qty, 2) if meter_qty > 0 else line.unit_rate
             _record_receipt(
                 db,
@@ -8237,15 +8127,15 @@ def create_material_receipt(payload: MaterialReceiptPayload, user: User = Depend
                 user_name=user.name,
                 receipt_line_id=line.id,
                 manual_meter_quantity=meter_qty,
-                original_quantity=line.received_quantity,
+                original_quantity=final_qty,
                 original_uom=line.uom or "Kg",
             )
-        else:
+        elif final_qty > 0:
             _record_receipt(
                 db,
                 name=group_name,
                 stock_item=item_name,
-                quantity=line.received_quantity,
+                quantity=final_qty,
                 rate=line.unit_rate,
                 vendor_name=order.supplier,
                 reference_no=order.order_number,
@@ -8253,6 +8143,16 @@ def create_material_receipt(payload: MaterialReceiptPayload, user: User = Depend
                 uom=line.uom,
                 user_name=user.name,
                 receipt_line_id=line.id,
+            )
+        if var_val != 0.0:
+            log_activity(
+                db,
+                "Material Receipt Variance",
+                "StorePurchaseOrder",
+                f"Receipt #{receipt.id} ({receipt.invoice_number}) line '{line.item_description}': Received {line.received_quantity:g}, Variance {var_val:+g}, Final Inventory Qty {final_qty:g}.",
+                user.name,
+                entity_id=receipt.id,
+                workspace="Store",
             )
 
 
@@ -8331,14 +8231,28 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
         ordered_quantity = ordered_by_item.get(line.item_description.strip().lower())
         if ordered_quantity is None or line.received_quantity > ordered_quantity:
             raise HTTPException(status_code=422, detail=f"Invalid received quantity for '{line.item_description}'.")
+        _validate_variance_and_final_qty(
+            line.item_description,
+            ordered_quantity,
+            line.received_quantity,
+            getattr(line, "variance_quantity", None),
+        )
 
-    # Check if lines or received quantities changed
+    # Check if lines or received/variance/meter quantities changed
     existing_lines_map = {
-        (line.item_description.strip().lower(), float(line.unit_rate or 0)): float(line.received_quantity or 0)
+        (line.item_description.strip().lower(), float(line.unit_rate or 0)): (
+            float(line.received_quantity or 0),
+            float(line.variance_quantity) if getattr(line, "variance_quantity", None) is not None else None,
+            float(line.manual_meter_quantity) if getattr(line, "manual_meter_quantity", None) is not None else None,
+        )
         for line in receipt.lines
     }
     payload_lines_map = {
-        (line.item_description.strip().lower(), float(line.unit_rate or 0)): float(line.received_quantity or 0)
+        (line.item_description.strip().lower(), float(line.unit_rate or 0)): (
+            float(line.received_quantity or 0),
+            float(line.variance_quantity) if getattr(line, "variance_quantity", None) is not None else None,
+            float(line.manual_meter_quantity) if getattr(line, "manual_meter_quantity", None) is not None else None,
+        )
         for line in payload.lines
     }
     lines_changed = (existing_lines_map != payload_lines_map or len(receipt.lines) != len(payload.lines))
@@ -8428,30 +8342,36 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
             db.flush()
 
         db.query(StorePurchaseMaterialReceiptLine).filter_by(receipt_id=receipt.id).delete(synchronize_session=False)
-        new_lines = [
-            StorePurchaseMaterialReceiptLine(
-                receipt_id=receipt.id,
-                line_number=index,
-                item_description=line.item_description.strip(),
-                ordered_quantity=line.ordered_quantity,
-                received_quantity=line.received_quantity,
-                uom=line.uom.strip() or "Nos",
-                unit_rate=line.unit_rate,
-                amount=round(line.received_quantity * line.unit_rate, 2),
-                manual_meter_quantity=line.manual_meter_quantity if (line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0) else None,
-                is_meter_entry=bool(line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0),
+        new_lines = []
+        for index, line in enumerate(payload.lines, start=1):
+            var_val = getattr(line, "variance_quantity", None)
+            final_qty = max(0.0, round(float(line.received_quantity or 0) + (float(var_val) if var_val is not None else 0.0), 4))
+            new_lines.append(
+                StorePurchaseMaterialReceiptLine(
+                    receipt_id=receipt.id,
+                    line_number=index,
+                    item_description=line.item_description.strip(),
+                    ordered_quantity=line.ordered_quantity,
+                    received_quantity=line.received_quantity,
+                    variance_quantity=float(var_val) if var_val is not None else None,
+                    uom=line.uom.strip() or "Nos",
+                    unit_rate=line.unit_rate,
+                    amount=round(final_qty * line.unit_rate, 2),
+                    manual_meter_quantity=line.manual_meter_quantity if (line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0) else None,
+                    is_meter_entry=bool(line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0),
+                )
             )
-            for index, line in enumerate(payload.lines, start=1)
-        ]
         db.add_all(new_lines)
         db.flush()
 
         for line in new_lines:
-            if line.received_quantity > 0:
+            var_val = float(line.variance_quantity) if line.variance_quantity is not None else 0.0
+            final_qty = max(0.0, round(float(line.received_quantity or 0) + var_val, 4))
+            if line.received_quantity > 0 or final_qty > 0:
                 group_name, item_name = _inventory_group_and_item(db, line.item_description)
                 if line.is_meter_entry and line.manual_meter_quantity and float(line.manual_meter_quantity) > 0:
                     meter_qty = float(line.manual_meter_quantity)
-                    line_amt = round(line.received_quantity * line.unit_rate, 2)
+                    line_amt = round(final_qty * line.unit_rate, 2)
                     meter_rate = round(line_amt / meter_qty, 2) if meter_qty > 0 else line.unit_rate
                     rec_item = _record_receipt(
                         db,
@@ -8466,17 +8386,17 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                         user_name=user.name,
                         receipt_line_id=line.id,
                         manual_meter_quantity=meter_qty,
-                        original_quantity=line.received_quantity,
+                        original_quantity=final_qty,
                         original_uom=line.uom or "Kg",
                     )
                     if rec_item:
                         affected_item_ids.add(rec_item.id)
-                else:
+                elif final_qty > 0:
                     rec_item = _record_receipt(
                         db,
                         name=group_name,
                         stock_item=item_name,
-                        quantity=line.received_quantity,
+                        quantity=final_qty,
                         rate=line.unit_rate,
                         vendor_name=order.supplier,
                         reference_no=order.order_number,
@@ -8487,6 +8407,16 @@ def update_material_receipt(receipt_id: int, payload: MaterialReceiptPayload, us
                     )
                     if rec_item:
                         affected_item_ids.add(rec_item.id)
+                if var_val != 0.0:
+                    log_activity(
+                        db,
+                        "Material Receipt Variance",
+                        "StorePurchaseOrder",
+                        f"Updated Receipt #{receipt.id} ({receipt.invoice_number}) line '{line.item_description}': Received {line.received_quantity:g}, Variance {var_val:+g}, Final Inventory Qty {final_qty:g}.",
+                        user.name,
+                        entity_id=receipt.id,
+                        workspace="Store",
+                    )
 
         db.flush()
         for aff_id in affected_item_ids:
@@ -11008,6 +10938,7 @@ def _material_receipt_response(receipt: StorePurchaseMaterialReceipt):
                 "item_description": line.item_description,
                 "ordered_quantity": line.ordered_quantity,
                 "received_quantity": line.received_quantity,
+                "variance_quantity": getattr(line, "variance_quantity", None),
                 "uom": line.uom,
                 "unit_rate": line.unit_rate,
                 "amount": line.amount,

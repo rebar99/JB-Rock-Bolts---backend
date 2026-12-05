@@ -644,6 +644,7 @@ async def lifespan(app: FastAPI):
             for col, dtype in [
                 ("manual_meter_quantity", "FLOAT NULL"),
                 ("is_meter_entry", "TINYINT(1) NOT NULL DEFAULT 0"),
+                ("variance_quantity", "FLOAT NULL"),
             ]:
                 try:
                     conn.execute(text(f"SELECT {col} FROM store_purchase_material_receipt_lines LIMIT 1"))

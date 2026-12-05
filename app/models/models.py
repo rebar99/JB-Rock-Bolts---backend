@@ -446,6 +446,7 @@ class StorePurchaseMaterialReceiptLine(Base):
     item_description = Column(String(500), nullable=False)
     ordered_quantity = Column(Float, nullable=False, default=0)
     received_quantity = Column(Float, nullable=False, default=0)
+    variance_quantity = Column(Float, nullable=True, default=None)
     uom = Column(String(50), nullable=False, default="Nos")
     unit_rate = Column(Float, nullable=False, default=0)
     amount = Column(Float, nullable=False, default=0)
