@@ -126,6 +126,17 @@ router = APIRouter(prefix="/api/store-purchase", tags=["Store Purchase"])
 
 
 
+class ReceiptEntryPayload(BaseModel):
+    tx_id: int | None = None
+    is_opening: bool = False
+    previous_quantity: float = Field(default=0, ge=0)
+    current_month_quantity: float = Field(default=0, ge=0)
+    rate: float = Field(default=0, ge=0)
+    receipt_date: date | None = None
+    vendor_name: str | None = None
+    reference_no: str | None = None
+
+
 class ItemPayload(BaseModel):
 
 
@@ -239,6 +250,14 @@ class ItemPayload(BaseModel):
 
 
     current_month_quantity: float = Field(default=0, ge=0)
+
+
+
+
+
+
+
+    receipt_entries: list[ReceiptEntryPayload] | None = None
 
 
 
@@ -5139,38 +5158,84 @@ def update_item(item_id: int, payload: ItemPayload, _: User = Depends(store_admi
 
 
 
-    for key, value in payload.model_dump(exclude={"quantity", "previous_quantity", "current_month_quantity"}).items(): setattr(item, key, value)
+    for key, value in payload.model_dump(exclude={"quantity", "previous_quantity", "current_month_quantity", "receipt_entries"}).items(): setattr(item, key, value)
     item.rate = float(payload.rate or 0.0)
     for si in getattr(item, "stock_items", []):
         if len(item.stock_items) <= 1:
             si.rate = item.rate
 
+    if payload.receipt_entries is not None:
+        existing_rec_txs = {
+            t.id: t
+            for t in db.query(StorePurchaseStockTransaction)
+            .filter(
+                StorePurchaseStockTransaction.item_id == item.id,
+                StorePurchaseStockTransaction.transaction_type == "RECEIPT",
+            )
+            .all()
+        }
+        kept_tx_ids = set()
+        total_prev = 0.0
+        total_curr = 0.0
+        today_dt = date.today()
+        prev_month_dt = date(today_dt.year - 1, 12, 1) if today_dt.month == 1 else date(today_dt.year, today_dt.month - 1, 1)
 
+        for entry in payload.receipt_entries:
+            e_prev = float(entry.previous_quantity or 0)
+            e_curr = float(entry.current_month_quantity or 0)
+            e_qty = round(e_prev + e_curr, 4)
+            e_rate = float(entry.rate or 0)
+            total_prev += e_prev
+            total_curr += e_curr
 
+            if entry.tx_id and entry.tx_id in existing_rec_txs:
+                tx = existing_rec_txs[entry.tx_id]
+                tx.quantity = e_qty
+                tx.rate = e_rate
+                tx.amount = round(e_qty * e_rate, 2)
+                kept_tx_ids.add(entry.tx_id)
+            elif not entry.is_opening and e_qty > 0:
+                tx_dt = entry.receipt_date or (today_dt if e_curr > 0 else prev_month_dt)
+                db.add(
+                    StorePurchaseStockTransaction(
+                        item_id=item.id,
+                        transaction_type="RECEIPT",
+                        quantity=e_qty,
+                        rate=e_rate,
+                        amount=round(e_qty * e_rate, 2),
+                        transaction_date=tx_dt,
+                        vendor_name=entry.vendor_name or item.vendor_name,
+                        reference_no=entry.reference_no or item.reference_no,
+                        required_for=item.required_for,
+                        location=item.location,
+                        created_by=_.name,
+                    )
+                )
 
+        for tid, old_tx in existing_rec_txs.items():
+            if tid not in kept_tx_ids:
+                db.delete(old_tx)
 
-
-
-    
-
-
-
-
-
-
-
-    item.previous_quantity = float(payload.previous_quantity or 0)
-    item.current_month_quantity = float(payload.current_month_quantity or 0)
-    expected_tot = float(payload.quantity or 0)
-    if round(item.previous_quantity + item.current_month_quantity, 2) != round(expected_tot, 2):
-        if expected_tot >= item.previous_quantity:
-            item.current_month_quantity = round(expected_tot - item.previous_quantity, 2)
-        else:
-            item.previous_quantity = expected_tot
-            item.current_month_quantity = 0.0
-    item.total_received_quantity = item.previous_quantity + item.current_month_quantity
-    item.quantity = item.total_received_quantity - (item.issued_quantity or 0)
-    item.month_key = date.today().strftime("%Y-%m")
+        item.previous_quantity = round(total_prev, 4)
+        item.current_month_quantity = round(total_curr, 4)
+        item.total_received_quantity = round(total_prev + total_curr, 4)
+        item.quantity = max(0.0, round(item.total_received_quantity - float(item.issued_quantity or 0), 4))
+        item.month_key = today_dt.strftime("%Y-%m")
+        if payload.receipt_entries:
+            item.rate = float(payload.receipt_entries[-1].rate or 0)
+    else:
+        item.previous_quantity = float(payload.previous_quantity or 0)
+        item.current_month_quantity = float(payload.current_month_quantity or 0)
+        expected_tot = float(payload.quantity or 0)
+        if round(item.previous_quantity + item.current_month_quantity, 2) != round(expected_tot, 2):
+            if expected_tot >= item.previous_quantity:
+                item.current_month_quantity = round(expected_tot - item.previous_quantity, 2)
+            else:
+                item.previous_quantity = expected_tot
+                item.current_month_quantity = 0.0
+        item.total_received_quantity = item.previous_quantity + item.current_month_quantity
+        item.quantity = item.total_received_quantity - (item.issued_quantity or 0)
+        item.month_key = date.today().strftime("%Y-%m")
 
 
 
