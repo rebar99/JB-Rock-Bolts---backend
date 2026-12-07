@@ -136,6 +136,8 @@ class WorkOrderSaleCreate(BaseModel):
     ship_to: Optional[str] = None
     bill_to: Optional[str] = None
     dispatched_through: Optional[str] = None
+    bill_period_from: Optional[date] = None
+    bill_period_to: Optional[date] = None
     e_way_bill_no: Optional[str] = None
     buyers_order_no: Optional[str] = None
     payment_terms: Optional[str] = None
@@ -153,6 +155,8 @@ class WorkOrderSaleUpdate(BaseModel):
     ship_to: Optional[str] = None
     bill_to: Optional[str] = None
     dispatched_through: Optional[str] = None
+    bill_period_from: Optional[date] = None
+    bill_period_to: Optional[date] = None
     e_way_bill_no: Optional[str] = None
     buyers_order_no: Optional[str] = None
     payment_terms: Optional[str] = None
@@ -187,6 +191,8 @@ class WorkOrderSaleOut(BaseModel):
     ship_to: Optional[str] = None
     bill_to: Optional[str] = None
     dispatched_through: Optional[str] = None
+    bill_period_from: Optional[date] = None
+    bill_period_to: Optional[date] = None
     e_way_bill_no: Optional[str] = None
     buyers_order_no: Optional[str] = None
     payment_terms: Optional[str] = None

@@ -19,6 +19,8 @@ from app.models.models import (
     HRAttendanceClose,
     HRAttendanceTrackedEmployee,
     HREmployee,
+    HRGroup,
+    HRLocation,
     HRSalary,
     HRSalaryAudit,
     HRSalaryConfig,
@@ -121,6 +123,7 @@ def _employee_to_dict(emp: HREmployee, detail: bool = False) -> dict:
         "id": emp.id,
         "display_order": getattr(emp, "display_order", 0) or 0,
         "employee_code": emp.employee_code,
+        "group_name": getattr(emp, "group_name", None),
         "name": emp.name,
         "designation": emp.designation,
         "father_name": emp.father_name,
@@ -166,6 +169,7 @@ def _employee_to_dict(emp: HREmployee, detail: bool = False) -> dict:
 
 class EmployeeCreate(BaseModel):
     employee_code: Optional[str] = None
+    group_name: Optional[str] = None
     name: str
     designation: Optional[str] = None
     father_name: Optional[str] = None
@@ -196,6 +200,14 @@ class EmployeeUpdate(EmployeeCreate):
 
 class EmployeeReorderPayload(BaseModel):
     employee_ids: List[int]
+
+
+class HRGroupPayload(BaseModel):
+    name: str
+
+
+class HRLocationPayload(BaseModel):
+    name: str
 
 
 class AttendanceMark(BaseModel):
@@ -288,13 +300,16 @@ def hr_dashboard(
     total_emp = db.query(func.count(HREmployee.id)).scalar() or 0
     active_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.is_active == True).scalar() or 0
 
+    PRESENT_STATUSES = ["P", "TR", "WO", "HOL", "CL"]
+    LEAVE_STATUSES = ["A", "H", "HD", "HP", "L", "PL", "UL"]
+
     # Today's live attendance
-    present_today = db.query(func.count(HRAttendance.id)).filter(
-        HRAttendance.attendance_date == today, HRAttendance.status.in_(["P", "TR"]),
+    present_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
+        HRAttendance.attendance_date == today, HRAttendance.status.in_(PRESENT_STATUSES),
     ).scalar() or 0
 
-    leave_today = db.query(func.count(HRAttendance.id)).filter(
-        HRAttendance.attendance_date == today, HRAttendance.status.in_(["L", "PL", "UL", "A"]),
+    leave_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
+        HRAttendance.attendance_date == today, HRAttendance.status.in_(LEAVE_STATUSES),
     ).scalar() or 0
 
     # Selected month attendance close status
@@ -304,12 +319,101 @@ def hr_dashboard(
     is_attendance_closed = bool(att_close and att_close.is_closed)
 
     employees_present_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
-        HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(["P", "TR"]),
+        HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(PRESENT_STATUSES),
     ).scalar() or 0
 
     employees_on_leave_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
-        HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(["L", "PL", "UL", "A"]),
+        HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(LEAVE_STATUSES),
     ).scalar() or 0
+
+    # Detailed lists for clickable dashboard cards
+    is_current_month_flag = (sel_month == today.month and sel_year == today.year)
+    emp_map = {
+        e.id: e
+        for e in db.query(HREmployee).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    }
+
+    present_details = []
+    leave_details = []
+
+    if is_current_month_flag:
+        today_att = db.query(HRAttendance).filter(HRAttendance.attendance_date == today).all()
+        for rec in today_att:
+            e = emp_map.get(rec.employee_id)
+            if not e:
+                continue
+            item = {
+                "employee_id": e.id,
+                "employee_code": e.employee_code,
+                "name": e.name,
+                "designation": e.designation or "—",
+                "location": e.location or "—",
+                "group_name": getattr(e, "group_name", None) or "—",
+                "status": rec.status,
+            }
+            if rec.status in PRESENT_STATUSES:
+                present_details.append(item)
+            elif rec.status in LEAVE_STATUSES:
+                leave_details.append(item)
+    else:
+        month_att = db.query(HRAttendance).filter(
+            HRAttendance.month == sel_month,
+            HRAttendance.year == sel_year,
+            HRAttendance.status.in_(PRESENT_STATUSES + LEAVE_STATUSES),
+        ).all()
+        p_map = {}
+        l_map = {}
+        for rec in month_att:
+            eid = rec.employee_id
+            st = rec.status
+            if st in PRESENT_STATUSES:
+                entry = p_map.setdefault(eid, {"present_days": 0, "wo_days": 0, "hol_days": 0, "cl_days": 0})
+                if st in ("P", "TR"):
+                    entry["present_days"] += 1
+                elif st == "WO":
+                    entry["wo_days"] += 1
+                elif st == "HOL":
+                    entry["hol_days"] += 1
+                elif st == "CL":
+                    entry["cl_days"] += 1
+            elif st in LEAVE_STATUSES:
+                entry = l_map.setdefault(eid, {"absent_days": 0, "half_ded_days": 0, "half_noded_days": 0, "pl_days": 0, "ul_days": 0})
+                if st == "A":
+                    entry["absent_days"] += 1
+                elif st == "H":
+                    entry["half_ded_days"] += 1
+                elif st in ("HD", "HP"):
+                    entry["half_noded_days"] += 1
+                elif st in ("PL", "L"):
+                    entry["pl_days"] += 1
+                elif st == "UL":
+                    entry["ul_days"] += 1
+
+        for eid, e in emp_map.items():
+            if eid in p_map:
+                c = p_map[eid]
+                present_details.append({
+                    "employee_id": e.id,
+                    "employee_code": e.employee_code,
+                    "name": e.name,
+                    "designation": e.designation or "—",
+                    "location": e.location or "—",
+                    "group_name": getattr(e, "group_name", None) or "—",
+                    **c,
+                    "days": c["present_days"] + c["wo_days"] + c["hol_days"] + c["cl_days"],
+                })
+            if eid in l_map:
+                c = l_map[eid]
+                leave_details.append({
+                    "employee_id": e.id,
+                    "employee_code": e.employee_code,
+                    "name": e.name,
+                    "designation": e.designation or "—",
+                    "location": e.location or "—",
+                    "group_name": getattr(e, "group_name", None) or "—",
+                    **c,
+                    "days": c["absent_days"] + c["half_ded_days"] + c["half_noded_days"] + c["pl_days"] + c["ul_days"],
+                })
 
     # Selected month salaries
     month_salaries = db.query(HRSalary).filter(
@@ -372,6 +476,25 @@ def hr_dashboard(
             "salaries_count": len(m_sals),
         })
 
+    # Month calendar summary (Total Days, Sundays/Week Offs, Holidays, Expected Working Days)
+    days_in_sel_month = calendar.monthrange(sel_year, sel_month)[1]
+    sundays_in_month = sum(
+        1 for d in range(1, days_in_sel_month + 1)
+        if date(sel_year, sel_month, d).weekday() == 6
+    )
+    hol_dates = {
+        rec.attendance_date
+        for rec in db.query(HRAttendance.attendance_date).filter(
+            HRAttendance.month == sel_month,
+            HRAttendance.year == sel_year,
+            HRAttendance.status == "HOL",
+        ).all()
+        if rec.attendance_date
+    }
+    holidays_in_month = len(hol_dates)
+    non_sunday_holidays = len([d for d in hol_dates if d.weekday() != 6])
+    expected_working_days = max(0, days_in_sel_month - sundays_in_month - non_sunday_holidays)
+
     return {
         "selected_period": {
             "month": sel_month,
@@ -379,12 +502,20 @@ def hr_dashboard(
             "month_name": MONTH_NAMES[sel_month],
             "is_current_month": (sel_month == today.month and sel_year == today.year),
         },
+        "month_summary": {
+            "days_in_month": days_in_sel_month,
+            "week_offs": sundays_in_month,
+            "holidays": holidays_in_month,
+            "expected_working_days": expected_working_days,
+        },
         "total_employees": total_emp,
         "active_employees": active_emp,
         "present_today": present_today,
         "on_leave_today": leave_today,
         "employees_present_in_month": employees_present_in_month,
         "employees_on_leave_in_month": employees_on_leave_in_month,
+        "present_details": present_details,
+        "leave_details": leave_details,
         "is_attendance_closed": is_attendance_closed,
         "attendance_closed_by": att_close.closed_by if att_close and att_close.is_closed else None,
         "attendance_closed_at": att_close.closed_at.isoformat() if att_close and att_close.closed_at else None,
@@ -402,6 +533,338 @@ def hr_dashboard(
 # Employees
 # ─────────────────────────────────────────────
 
+def _require_hr_admin(current_user: User):
+    is_admin = bool(
+        getattr(current_user, "is_super_admin", False)
+        or getattr(current_user, "is_admin", False)
+        or str(getattr(current_user, "role", "") or "").lower() in ("admin", "super_admin", "superadmin")
+    )
+    if not is_admin:
+        raise HTTPException(403, "Only Admin or Super Admin can manage Group Names.")
+
+
+@router.get("/groups")
+def list_hr_groups(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    groups = db.query(HRGroup).order_by(HRGroup.name.asc()).all()
+    counts_rows = (
+        db.query(func.lower(func.trim(HREmployee.group_name)), func.count(HREmployee.id))
+        .filter(HREmployee.group_name != None, HREmployee.group_name != "")
+        .group_by(func.lower(func.trim(HREmployee.group_name)))
+        .all()
+    )
+    count_map = {k: cnt for k, cnt in counts_rows if k}
+    return [
+        {
+            "id": g.id,
+            "name": g.name,
+            "employee_count": count_map.get(g.name.strip().lower(), 0),
+            "created_by": g.created_by,
+            "created_at": g.created_at.isoformat() if g.created_at else None,
+        }
+        for g in groups
+    ]
+
+
+@router.post("/groups", status_code=201)
+def create_hr_group(
+    payload: HRGroupPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user)
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(400, "Group Name cannot be empty.")
+    existing = db.query(HRGroup).filter(func.lower(func.trim(HRGroup.name)) == name.lower()).first()
+    if existing:
+        raise HTTPException(400, f"Group Name '{existing.name}' already exists.")
+    grp = HRGroup(name=name, created_by=current_user.name)
+    db.add(grp)
+    db.commit()
+    db.refresh(grp)
+    try:
+        log = SystemLog(
+            action="HR Group Added",
+            entity_type="HRGroup",
+            entity_id=grp.id,
+            entity_name=grp.name,
+            details=f"Admin {current_user.name} added Group Name '{grp.name}'.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+    except Exception:
+        pass
+    return {"id": grp.id, "name": grp.name, "employee_count": 0, "created_by": grp.created_by}
+
+
+@router.put("/groups/{group_id}")
+def update_hr_group(
+    group_id: int,
+    payload: HRGroupPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user)
+    grp = db.get(HRGroup, group_id)
+    if not grp:
+        raise HTTPException(404, "Group Name not found.")
+    new_name = (payload.name or "").strip()
+    if not new_name:
+        raise HTTPException(400, "Group Name cannot be empty.")
+    conflict = (
+        db.query(HRGroup)
+        .filter(HRGroup.id != grp.id, func.lower(func.trim(HRGroup.name)) == new_name.lower())
+        .first()
+    )
+    if conflict:
+        raise HTTPException(400, f"Group Name '{conflict.name}' already exists.")
+
+    old_name = grp.name
+    grp.name = new_name
+    if old_name != new_name:
+        db.query(HREmployee).filter(
+            func.lower(func.trim(HREmployee.group_name)) == old_name.strip().lower()
+        ).update({"group_name": new_name}, synchronize_session=False)
+    db.commit()
+    db.refresh(grp)
+    try:
+        log = SystemLog(
+            action="HR Group Updated",
+            entity_type="HRGroup",
+            entity_id=grp.id,
+            entity_name=grp.name,
+            details=f"Admin {current_user.name} renamed Group Name '{old_name}' to '{new_name}'.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+    except Exception:
+        pass
+    emp_count = (
+        db.query(func.count(HREmployee.id))
+        .filter(func.lower(func.trim(HREmployee.group_name)) == new_name.lower())
+        .scalar()
+        or 0
+    )
+    return {"id": grp.id, "name": grp.name, "employee_count": emp_count, "created_by": grp.created_by}
+
+
+@router.delete("/groups/{group_id}")
+def delete_hr_group(
+    group_id: int,
+    force: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user)
+    grp = db.get(HRGroup, group_id)
+    if not grp:
+        raise HTTPException(404, "Group Name not found.")
+    old_name = grp.name
+    assigned_q = db.query(HREmployee).filter(
+        func.lower(func.trim(HREmployee.group_name)) == old_name.strip().lower()
+    )
+    assigned_count = assigned_q.count()
+    if assigned_count > 0 and not force:
+        raise HTTPException(
+            400,
+            f"Group Name '{old_name}' is currently assigned to {assigned_count} employee(s). Please confirm deletion to unassign it from those employees."
+        )
+    if assigned_count > 0 and force:
+        assigned_q.update({"group_name": None}, synchronize_session=False)
+    db.delete(grp)
+    db.commit()
+    try:
+        log = SystemLog(
+            action="HR Group Deleted",
+            entity_type="HRGroup",
+            entity_id=group_id,
+            entity_name=old_name,
+            details=f"Admin {current_user.name} deleted Group Name '{old_name}' (unassigned from {assigned_count} employee(s)).",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+    except Exception:
+        pass
+    return {"success": True, "deleted": old_name, "unassigned_count": assigned_count}
+
+
+def _seed_hr_locations_if_empty(db: Session):
+    existing_count = db.query(func.count(HRLocation.id)).scalar() or 0
+    if existing_count == 0:
+        emp_locs = (
+            db.query(HREmployee.location)
+            .filter(HREmployee.location != None, HREmployee.location != "")
+            .distinct()
+            .all()
+        )
+        seen = set()
+        for (loc_val,) in emp_locs:
+            clean = (loc_val or "").strip()
+            if clean and clean.lower() not in seen:
+                seen.add(clean.lower())
+                db.add(HRLocation(name=clean, created_by="System"))
+        if seen:
+            db.commit()
+
+
+@router.get("/locations")
+def list_hr_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    _seed_hr_locations_if_empty(db)
+    locs = db.query(HRLocation).order_by(HRLocation.name.asc()).all()
+    counts_rows = (
+        db.query(func.lower(func.trim(HREmployee.location)), func.count(HREmployee.id))
+        .filter(HREmployee.location != None, HREmployee.location != "")
+        .group_by(func.lower(func.trim(HREmployee.location)))
+        .all()
+    )
+    count_map = {k: cnt for k, cnt in counts_rows if k}
+    return [
+        {
+            "id": loc.id,
+            "name": loc.name,
+            "employee_count": count_map.get(loc.name.strip().lower(), 0),
+            "created_by": loc.created_by,
+            "created_at": loc.created_at.isoformat() if loc.created_at else None,
+        }
+        for loc in locs
+    ]
+
+
+@router.post("/locations", status_code=201)
+def create_hr_location(
+    payload: HRLocationPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user)
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(400, "Location cannot be empty.")
+    existing = db.query(HRLocation).filter(func.lower(func.trim(HRLocation.name)) == name.lower()).first()
+    if existing:
+        raise HTTPException(400, f"Location '{existing.name}' already exists.")
+    loc = HRLocation(name=name, created_by=current_user.name)
+    db.add(loc)
+    db.commit()
+    db.refresh(loc)
+    try:
+        log = SystemLog(
+            action="HR Location Added",
+            entity_type="HRLocation",
+            entity_id=loc.id,
+            entity_name=loc.name,
+            details=f"Admin {current_user.name} added Location '{loc.name}'.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+    except Exception:
+        pass
+    return {"id": loc.id, "name": loc.name, "employee_count": 0, "created_by": loc.created_by}
+
+
+@router.put("/locations/{location_id}")
+def update_hr_location(
+    location_id: int,
+    payload: HRLocationPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user)
+    loc = db.get(HRLocation, location_id)
+    if not loc:
+        raise HTTPException(404, "Location not found.")
+    new_name = (payload.name or "").strip()
+    if not new_name:
+        raise HTTPException(400, "Location cannot be empty.")
+    conflict = (
+        db.query(HRLocation)
+        .filter(HRLocation.id != loc.id, func.lower(func.trim(HRLocation.name)) == new_name.lower())
+        .first()
+    )
+    if conflict:
+        raise HTTPException(400, f"Location '{conflict.name}' already exists.")
+
+    old_name = loc.name
+    loc.name = new_name
+    if old_name != new_name:
+        db.query(HREmployee).filter(
+            func.lower(func.trim(HREmployee.location)) == old_name.strip().lower()
+        ).update({"location": new_name}, synchronize_session=False)
+    db.commit()
+    db.refresh(loc)
+    try:
+        log = SystemLog(
+            action="HR Location Updated",
+            entity_type="HRLocation",
+            entity_id=loc.id,
+            entity_name=loc.name,
+            details=f"Admin {current_user.name} renamed Location '{old_name}' to '{new_name}'.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+    except Exception:
+        pass
+    emp_count = (
+        db.query(func.count(HREmployee.id))
+        .filter(func.lower(func.trim(HREmployee.location)) == new_name.lower())
+        .scalar()
+        or 0
+    )
+    return {"id": loc.id, "name": loc.name, "employee_count": emp_count, "created_by": loc.created_by}
+
+
+@router.delete("/locations/{location_id}")
+def delete_hr_location(
+    location_id: int,
+    force: bool = Query(False),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user)
+    loc = db.get(HRLocation, location_id)
+    if not loc:
+        raise HTTPException(404, "Location not found.")
+    old_name = loc.name
+    assigned_q = db.query(HREmployee).filter(
+        func.lower(func.trim(HREmployee.location)) == old_name.strip().lower()
+    )
+    assigned_count = assigned_q.count()
+    if assigned_count > 0 and not force:
+        raise HTTPException(
+            400,
+            f"Location '{old_name}' is currently assigned to {assigned_count} employee(s). Please confirm deletion to unassign it from those employees."
+        )
+    if assigned_count > 0 and force:
+        assigned_q.update({"location": None}, synchronize_session=False)
+    db.delete(loc)
+    db.commit()
+    try:
+        log = SystemLog(
+            action="HR Location Deleted",
+            entity_type="HRLocation",
+            entity_id=location_id,
+            entity_name=old_name,
+            details=f"Admin {current_user.name} deleted Location '{old_name}' (unassigned from {assigned_count} employee(s)).",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+    except Exception:
+        pass
+    return {"success": True, "deleted": old_name, "unassigned_count": assigned_count}
+
+
 @router.get("/employees/meta/designations")
 def get_designations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     rows = db.query(HREmployee.designation).filter(HREmployee.designation != None).distinct().all()
@@ -410,8 +873,14 @@ def get_designations(db: Session = Depends(get_db), current_user: User = Depends
 
 @router.get("/employees/meta/locations")
 def get_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    rows = db.query(HREmployee.location).filter(HREmployee.location != None).distinct().all()
-    return sorted([r[0] for r in rows if r[0]])
+    _seed_hr_locations_if_empty(db)
+    loc_rows = db.query(HRLocation.name).all()
+    emp_rows = db.query(HREmployee.location).filter(HREmployee.location != None).distinct().all()
+    names = {r[0].strip() for r in loc_rows if r[0] and r[0].strip()}
+    for (r,) in emp_rows:
+        if r and r.strip():
+            names.add(r.strip())
+    return sorted(names, key=lambda x: x.lower())
 
 
 @router.get("/employees/meta/next-code")
@@ -424,6 +893,7 @@ def list_employees(
     is_active: Optional[bool] = None,
     designation: Optional[str] = Query(None),
     location: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -435,6 +905,8 @@ def list_employees(
         q = q.filter(HREmployee.designation.ilike(f"%{designation}%"))
     if location:
         q = q.filter(HREmployee.location.ilike(f"%{location}%"))
+    if group_name:
+        q = q.filter(func.lower(func.trim(HREmployee.group_name)) == group_name.strip().lower())
     if search:
         q = q.filter(
             HREmployee.name.ilike(f"%{search}%")
@@ -488,7 +960,14 @@ def create_employee(
     existing = db.query(HREmployee).filter(HREmployee.employee_code == code).first()
     if existing:
         raise HTTPException(400, f"Employee code '{code}' already exists. Please choose a unique code.")
+    grp_val = (payload.group_name or "").strip()
+    if not grp_val:
+        raise HTTPException(400, "Group Name is mandatory. Please select a Group Name.")
+    grp_obj = db.query(HRGroup).filter(func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
+    if not grp_obj:
+        raise HTTPException(400, f"Selected Group Name '{grp_val}' does not exist. Please ask Admin to create it first.")
     data = payload.model_dump(exclude_unset=True)
+    data["group_name"] = grp_obj.name
     if data.get("mobile"):
         mob = re.sub(r"\D", "", data["mobile"])
         if len(mob) != 10:
@@ -577,8 +1056,18 @@ def update_employee(
             raise HTTPException(400, "Mobile number exactly 10 digits hona chahiye.")
         data["mobile"] = mob
 
+    if "group_name" in data:
+        grp_val = (data["group_name"] or "").strip()
+        if not grp_val:
+            raise HTTPException(400, "Group Name is mandatory. Please select a Group Name.")
+        grp_obj = db.query(HRGroup).filter(func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
+        if not grp_obj:
+            raise HTTPException(400, f"Selected Group Name '{grp_val}' does not exist.")
+        data["group_name"] = grp_obj.name
+
     FIELD_LABELS = {
         "employee_code": "Emp Code",
+        "group_name": "Group Name",
         "name": "Name",
         "father_name": "Father Name",
         "designation": "Designation",
@@ -776,6 +1265,7 @@ def get_monthly_attendance(
     year: int = Query(...),
     location: Optional[str] = Query(None),
     designation: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
     search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -786,6 +1276,8 @@ def get_monthly_attendance(
         q = q.filter(HREmployee.location.ilike(f"%{location}%"))
     if designation:
         q = q.filter(HREmployee.designation.ilike(f"%{designation}%"))
+    if group_name:
+        q = q.filter(func.lower(func.trim(HREmployee.group_name)) == group_name.strip().lower())
     if search:
         q = q.filter(HREmployee.name.ilike(f"%{search}%") | HREmployee.employee_code.ilike(f"%{search}%"))
     employees = q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
@@ -838,6 +1330,7 @@ def get_monthly_attendance(
             "name": emp.name,
             "designation": emp.designation,
             "location": emp.location,
+            "group_name": getattr(emp, "group_name", None),
             "is_active": emp.is_active,
             "inactive_date": inact.isoformat() if inact else None,
             "date_of_joining": doj.isoformat() if doj else None,
@@ -1308,6 +1801,7 @@ def _build_performance_report(
             "name": emp.name,
             "designation": emp.designation,
             "location": emp.location,
+            "group_name": getattr(emp, "group_name", None),
             "is_active": emp.is_active,
         }
         for emp in selected_employees
@@ -1438,6 +1932,7 @@ def _build_performance_report(
             "name": emp.name,
             "designation": emp.designation,
             "location": emp.location,
+            "group_name": getattr(emp, "group_name", None),
             "is_active": emp.is_active,
             "present_only": p_count,
             "travel_days": tr_count,
@@ -2170,6 +2665,7 @@ def _salary_to_dict(s: HRSalary, total_paid_days: Optional[float] = None, db: Op
         d["employee_code"] = s.employee.employee_code
         d["designation"] = s.employee.designation
         d["location"] = s.employee.location
+        d["group_name"] = getattr(s.employee, "group_name", None)
         d["bank_account_number"] = s.employee.bank_account_number or ""
         d["bank_ifsc"] = s.employee.bank_ifsc or ""
         d["bank_name"] = s.employee.bank_name or ""
@@ -2423,6 +2919,7 @@ def list_salaries(
     month: Optional[int] = Query(None),
     year: Optional[int] = Query(None),
     status: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
     employee_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -2434,11 +2931,193 @@ def list_salaries(
         q = q.filter(HRSalary.year == year)
     if status:
         q = q.filter(HRSalary.payment_status == status)
+    if group_name:
+        q = q.filter(func.lower(func.trim(HREmployee.group_name)) == group_name.strip().lower())
     if employee_id:
         q = q.filter(HRSalary.employee_id == employee_id)
     salaries = q.order_by(HRSalary.year.desc(), HRSalary.month.desc(), HREmployee.display_order.asc(), HREmployee.id.asc()).all()
     paid_days_map = _build_salary_paid_days_map(salaries, db)
     return [_salary_to_dict(s, total_paid_days=paid_days_map.get(s.id)) for s in salaries]
+
+
+@router.get("/salary/export")
+def export_salary_excel(
+    month: int = Query(...),
+    year: int = Query(...),
+    status: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
+    mode: str = Query("proper"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+
+    q = db.query(HRSalary).join(HREmployee).filter(HRSalary.month == month, HRSalary.year == year)
+    if status:
+        q = q.filter(HRSalary.payment_status == status)
+    if group_name:
+        q = q.filter(func.lower(func.trim(HREmployee.group_name)) == group_name.strip().lower())
+
+    salaries = q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    if not salaries:
+        raise HTTPException(404, "No salary records found to export.")
+
+    paid_days_map = _build_salary_paid_days_map(salaries, db)
+    rows_data = [_salary_to_dict(s, total_paid_days=paid_days_map.get(s.id)) for s in salaries]
+
+    headers = [
+        "SR No",
+        "Employee Code",
+        "Account No.",
+        "IFSC Code",
+        "Name",
+        "Group Name",
+        "Designation",
+        "Salary",
+        "Total Days",
+        "Basic Salary",
+        "HRA",
+        "CONV",
+        "Med. Allow.",
+        "Gross Earned",
+        "OT / TA",
+        "PF",
+        "ESI",
+        "Adv.",
+        "TDS",
+        "Total Deductions",
+        "Net Payable",
+        "Status",
+    ]
+
+    def _populate_sheet(ws, items):
+        ws.append(headers)
+        style_header_row(ws, len(headers))
+
+        totals = {
+            "present_salary": 0.0,
+            "basic_salary": 0.0,
+            "hra": 0.0,
+            "conveyance": 0.0,
+            "medical_allowance": 0.0,
+            "gross_salary": 0.0,
+            "ot_ta": 0.0,
+            "pf_deduction": 0.0,
+            "esi_deduction": 0.0,
+            "advance_deduction": 0.0,
+            "tds_deduction": 0.0,
+            "total_deductions": 0.0,
+            "net_salary": 0.0,
+        }
+
+        for idx, sal in enumerate(items, start=1):
+            ot_ta = round(float(sal.get("overtime_amount") or 0) + float(sal.get("travel_allowance") or 0), 2)
+            totals["present_salary"] += float(sal.get("present_salary") or 0)
+            totals["basic_salary"] += float(sal.get("basic_salary") or 0)
+            totals["hra"] += float(sal.get("hra") or 0)
+            totals["conveyance"] += float(sal.get("conveyance") or 0)
+            totals["medical_allowance"] += float(sal.get("medical_allowance") or 0)
+            totals["gross_salary"] += float(sal.get("gross_salary") or 0)
+            totals["ot_ta"] += ot_ta
+            totals["pf_deduction"] += float(sal.get("pf_deduction") or 0)
+            totals["esi_deduction"] += float(sal.get("esi_deduction") or 0)
+            totals["advance_deduction"] += float(sal.get("advance_deduction") or 0)
+            totals["tds_deduction"] += float(sal.get("tds_deduction") or 0)
+            totals["total_deductions"] += float(sal.get("total_deductions") or 0)
+            totals["net_salary"] += float(sal.get("net_salary") or 0)
+
+            ws.append([
+                idx,
+                sal.get("employee_code") or "",
+                str(sal.get("bank_account_number") or ""),
+                sal.get("bank_ifsc") or "",
+                sal.get("employee_name") or "",
+                sal.get("group_name") or "",
+                sal.get("designation") or "",
+                round(float(sal.get("present_salary") or 0), 2),
+                float(sal.get("total_paid_days") or 0),
+                round(float(sal.get("basic_salary") or 0), 2),
+                round(float(sal.get("hra") or 0), 2),
+                round(float(sal.get("conveyance") or 0), 2),
+                round(float(sal.get("medical_allowance") or 0), 2),
+                round(float(sal.get("gross_salary") or 0), 2),
+                ot_ta,
+                round(float(sal.get("pf_deduction") or 0), 2),
+                round(float(sal.get("esi_deduction") or 0), 2),
+                round(float(sal.get("advance_deduction") or 0), 2),
+                round(float(sal.get("tds_deduction") or 0), 2),
+                round(float(sal.get("total_deductions") or 0), 2),
+                round(float(sal.get("net_salary") or 0), 2),
+                sal.get("payment_status") or "",
+            ])
+
+        total_row_idx = ws.max_row + 1
+        ws.append([
+            "TOTAL",
+            "",
+            "",
+            "",
+            f"{len(items)} employee(s)",
+            "",
+            "",
+            round(totals["present_salary"], 2),
+            "",
+            round(totals["basic_salary"], 2),
+            round(totals["hra"], 2),
+            round(totals["conveyance"], 2),
+            round(totals["medical_allowance"], 2),
+            round(totals["gross_salary"], 2),
+            round(totals["ot_ta"], 2),
+            round(totals["pf_deduction"], 2),
+            round(totals["esi_deduction"], 2),
+            round(totals["advance_deduction"], 2),
+            round(totals["tds_deduction"], 2),
+            round(totals["total_deductions"], 2),
+            round(totals["net_salary"], 2),
+            "",
+        ])
+        for col_idx in range(1, len(headers) + 1):
+            ws.cell(row=total_row_idx, column=col_idx).font = Font(bold=True)
+
+    wb = Workbook()
+    month_name = calendar.month_name[month] if 1 <= month <= 12 else str(month)
+
+    if mode == "group_wise":
+        grouped = {}
+        for row in rows_data:
+            g_name = (row.get("group_name") or "").strip() or "Unassigned"
+            grouped.setdefault(g_name, []).append(row)
+
+        used_titles = set()
+        first = True
+        for g_name, items in grouped.items():
+            clean_title = re.sub(r"[\[\]:*?/\\]", "_", g_name).strip() or "Group"
+            base_title = clean_title[:31]
+            sheet_title = base_title
+            counter = 2
+            while sheet_title.lower() in used_titles:
+                suffix = f"_{counter}"
+                sheet_title = f"{base_title[:31 - len(suffix)]}{suffix}"
+                counter += 1
+            used_titles.add(sheet_title.lower())
+
+            if first:
+                ws = wb.active
+                ws.title = sheet_title
+                first = False
+            else:
+                ws = wb.create_sheet(title=sheet_title)
+            _populate_sheet(ws, items)
+
+        filename = f"Salary_Sheet_GroupWise_{month_name}_{year}.xlsx"
+        return make_excel_response(wb, filename)
+
+    ws = wb.active
+    ws.title = "Salary Sheet"
+    _populate_sheet(ws, rows_data)
+    filename = f"Salary_Sheet_{month_name}_{year}.xlsx"
+    return make_excel_response(wb, filename)
 
 
 @router.get("/salary/{sal_id}")

@@ -1237,6 +1237,8 @@ class WorkOrderSale(Base):
     ship_to = Column(Text, nullable=True)
     bill_to = Column(Text, nullable=True)
     dispatched_through = Column(String(200), nullable=True)
+    bill_period_from = Column(Date, nullable=True)
+    bill_period_to = Column(Date, nullable=True)
     e_way_bill_no = Column(String(100), nullable=True)
     buyers_order_no = Column(String(100), nullable=True)
     payment_terms = Column(String(200), nullable=True)
@@ -1470,11 +1472,30 @@ class StoreVendor(Base):
 # HR Department Models
 # ─────────────────────────────────────────────────────────────────────────────
 
+class HRGroup(Base):
+    __tablename__ = "hr_groups"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), unique=True, nullable=False, index=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class HRLocation(Base):
+    __tablename__ = "hr_locations"
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), unique=True, nullable=False, index=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class HREmployee(Base):
     __tablename__ = "hr_employees"
     id = Column(Integer, primary_key=True, index=True)
     display_order = Column(Integer, default=0, nullable=True, index=True)
     employee_code = Column(String(20), unique=True, nullable=False, index=True)
+    group_name = Column(String(150), nullable=True, index=True)
     name = Column(String(150), nullable=False)
     designation = Column(String(100))
     father_name = Column(String(150))

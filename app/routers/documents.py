@@ -748,6 +748,16 @@ def get_invoice_document(sale_id: int, download: bool = False, db: Session = Dep
     ship_to_addr = sale.ship_to or location
     bill_to_addr = sale.bill_to or sale.client_name
     dispatched_via = sale.dispatched_through or "—"
+    bp_from = getattr(sale, "bill_period_from", None)
+    bp_to = getattr(sale, "bill_period_to", None)
+    if bp_from and bp_to:
+        bill_period_str = f"{_fmt_date(bp_from)} to {_fmt_date(bp_to)}"
+    elif bp_from:
+        bill_period_str = f"From {_fmt_date(bp_from)}"
+    elif bp_to:
+        bill_period_str = f"To {_fmt_date(bp_to)}"
+    else:
+        bill_period_str = "—"
     buyer_order = sale.buyers_order_no or sale.po_number
     hsn_sac    = sale.hsn_code or "—"
 
@@ -1211,6 +1221,16 @@ def get_wo_invoice_document(sale_id: int, download: bool = False, db: Session = 
     ship_to_addr = sale.ship_to or location
     bill_to_addr = sale.bill_to or sale.client_name
     dispatched_via = sale.dispatched_through or "—"
+    bp_from = getattr(sale, "bill_period_from", None)
+    bp_to = getattr(sale, "bill_period_to", None)
+    if bp_from and bp_to:
+        bill_period_str = f"{_fmt_date(bp_from)} to {_fmt_date(bp_to)}"
+    elif bp_from:
+        bill_period_str = f"From {_fmt_date(bp_from)}"
+    elif bp_to:
+        bill_period_str = f"To {_fmt_date(bp_to)}"
+    else:
+        bill_period_str = "—"
     buyer_order = sale.buyers_order_no or sale.wo_number
     hsn_sac = sale.hsn_code or "—"
 
@@ -1419,8 +1439,8 @@ def get_wo_invoice_document(sale_id: int, download: bool = False, db: Session = 
           <td class="val">{deliv_date}</td>
         </tr>
         <tr>
-          <td class="lbl">Dispatched through</td>
-          <td colspan="3">{dispatched_via}</td>
+          <td class="lbl">Bill Period</td>
+          <td colspan="3">{bill_period_str}</td>
         </tr>
         <tr>
           <td class="lbl">Destination</td>

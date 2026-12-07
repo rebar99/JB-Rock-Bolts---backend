@@ -97,7 +97,7 @@ def export_work_order_sales(db: Session = Depends(get_db)):
         "Item Name", "UOM", "Quantity", "Unit Price", "GST Rate (%)", "HSN/SAC",
         "Subtotal", "GST Amount", "Freight", "Grand Total",
         "Payment Status", "Payment Note", "Payment Terms",
-        "Dispatch From", "Ship To", "Bill To", "Dispatched Through",
+        "Dispatch From", "Ship To", "Bill To", "Bill Period",
         "E-Way Bill No", "Buyer's Order No",
         "Invoice Document URL", "E-Way Bill Document URL",
         "Created By",
@@ -132,7 +132,11 @@ def export_work_order_sales(db: Session = Depends(get_db)):
                 s.dispatch_from or "",
                 s.ship_to or "",
                 s.bill_to or "",
-                s.dispatched_through or "",
+                (
+                    f"{s.bill_period_from.strftime('%d-%m-%Y')} - {s.bill_period_to.strftime('%d-%m-%Y')}"
+                    if s.bill_period_from and s.bill_period_to
+                    else (s.bill_period_from.strftime('%d-%m-%Y') if s.bill_period_from else (s.bill_period_to.strftime('%d-%m-%Y') if s.bill_period_to else ""))
+                ),
                 s.e_way_bill_no or "",
                 s.buyers_order_no or "",
                 s.invoice_url or "",
@@ -355,6 +359,16 @@ def create_work_order_sale(payload: WorkOrderSaleCreate, db: Session = Depends(g
             detail="Invoice Number is mandatory."
         )
     invoice_number = str(payload.invoice_number).strip()
+    if not payload.bill_period_from or not payload.bill_period_to:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bill Period (From and To dates) is mandatory."
+        )
+    if payload.bill_period_from > payload.bill_period_to:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Bill Period 'From' date cannot be after 'To' date."
+        )
 
     sale = WorkOrderSale(
         wo_id=payload.wo_id,
@@ -375,6 +389,8 @@ def create_work_order_sale(payload: WorkOrderSaleCreate, db: Session = Depends(g
         ship_to=payload.ship_to,
         bill_to=payload.bill_to,
         dispatched_through=payload.dispatched_through,
+        bill_period_from=payload.bill_period_from,
+        bill_period_to=payload.bill_period_to,
         e_way_bill_no=payload.e_way_bill_no,
         buyers_order_no=payload.buyers_order_no,
         payment_terms=payload.payment_terms,

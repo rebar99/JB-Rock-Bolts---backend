@@ -589,6 +589,16 @@ def get_sales_filter_options(db: Session = Depends(get_db)):
 
 # ── Sales Report ──────────────────────────────────────────────────────────────
 
+def _build_client_filter(column, client_param: Optional[str]):
+    if not client_param or client_param.lower() == "all":
+        return None
+    names = [c.strip() for c in client_param.split("||") if c.strip()]
+    if not names:
+        return None
+    from sqlalchemy import or_
+    return or_(*[column.ilike(f"%{name}%") for name in names])
+
+
 @router.get("", response_model=ReportOut)
 def get_report(
     from_date: Optional[datetime] = None,
@@ -609,8 +619,9 @@ def get_report(
     if product:
         from app.models.models import SaleItem
         q = q.filter(Sale.items.any(SaleItem.item.ilike(f"%{product}%")))
-    if client and client.lower() != "all":
-        q = q.filter(Sale.client_name.ilike(f"%{client}%"))
+    client_cond = _build_client_filter(Sale.client_name, client)
+    if client_cond is not None:
+        q = q.filter(client_cond)
     if project and project.lower() != "all":
         q = q.filter(Sale.project.ilike(f"%{project}%"))
 
@@ -715,8 +726,9 @@ def get_report(
         cn_q = cn_q.filter(CreditNote.cn_date >= from_date.date())
     if to_date:
         cn_q = cn_q.filter(CreditNote.cn_date <= to_date.date())
-    if client and client.lower() != "all":
-        cn_q = cn_q.filter(CreditNote.client_name.ilike(f"%{client}%"))
+    cn_client_cond = _build_client_filter(CreditNote.client_name, client)
+    if cn_client_cond is not None:
+        cn_q = cn_q.filter(cn_client_cond)
     total_revenue -= sum(float(cn.total_amount or 0) for cn in cn_q.all())
 
     record_count = len(sales)

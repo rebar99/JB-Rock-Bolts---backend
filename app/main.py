@@ -94,6 +94,24 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     pass
 
+            for col in ["bill_period_from", "bill_period_to"]:
+                try:
+                    conn.execute(text(f"SELECT {col} FROM work_order_sales LIMIT 1"))
+                except Exception:
+                    try:
+                        conn.execute(text(f"ALTER TABLE work_order_sales ADD COLUMN {col} DATE NULL"))
+                    except Exception:
+                        pass
+
+            # Safely migrate hr_employees.group_name
+            try:
+                conn.execute(text("SELECT group_name FROM hr_employees LIMIT 1"))
+            except Exception:
+                try:
+                    conn.execute(text("ALTER TABLE hr_employees ADD COLUMN group_name VARCHAR(150) NULL"))
+                except Exception:
+                    pass
+
             # Safely migrate po_line_items.delivered_quantity
             try:
                 conn.execute(text("SELECT delivered_quantity FROM po_line_items LIMIT 1"))
