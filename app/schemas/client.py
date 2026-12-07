@@ -11,6 +11,12 @@ class ClientCreate(BaseModel):
     created_by: Optional[str] = None
 
 
+class ClientUpdate(BaseModel):
+    name: Optional[str] = None
+    location: Optional[str] = None
+    updated_by: Optional[str] = None
+
+
 class MergeClientsRequest(BaseModel):
     master_id: int
     duplicate_ids: List[int]

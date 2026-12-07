@@ -5,7 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from typing import List, Optional
 from app.database import get_db
 from app.models.models import Client, PurchaseOrder, Record
-from app.schemas.client import ClientCreate, ClientOut, ClientStats, MergeClientsRequest
+from app.schemas.client import ClientCreate, ClientUpdate, ClientOut, ClientStats, MergeClientsRequest
 from app.utils.helpers import log_activity, normalize_client_name
 from app.utils.auth import require_admin_for_write
 from app.models.models import User
@@ -93,6 +93,97 @@ def create_client(payload: ClientCreate, db: Session = Depends(get_db), current_
         created_at=client.created_at,
         order_count=0,
         total_purchases=0.0,
+    )
+
+
+@router.put("/{client_id}", response_model=ClientOut)
+def update_client(client_id: int, payload: ClientUpdate, db: Session = Depends(get_db), current_user: User = Depends(require_admin_for_write)):
+    from app.models.models import Sale, WorkOrder, WorkOrderSale, CreditNote
+
+    client = db.get(Client, client_id)
+    if not client:
+        raise HTTPException(status_code=404, detail="Client not found.")
+
+    old_name = client.name
+    old_location = client.location
+
+    new_name = payload.name.strip() if payload.name is not None else old_name
+    if not new_name:
+        raise HTTPException(status_code=400, detail="Client name cannot be empty.")
+
+    new_location = payload.location.strip() if payload.location is not None else old_location
+    if not new_location:
+        raise HTTPException(status_code=400, detail="Client location cannot be empty.")
+
+    if new_name.lower() != old_name.strip().lower():
+        conflict = db.query(Client).filter(
+            Client.id != client.id,
+            func.lower(func.trim(Client.name)) == new_name.lower()
+        ).first()
+        if conflict:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Another client with the name '{conflict.name}' already exists. Use Merge instead."
+            )
+
+    client.name = new_name
+    client.location = new_location
+
+    if new_name != old_name:
+        old_key = old_name.strip().lower()
+        db.query(PurchaseOrder).filter(
+            (PurchaseOrder.client_id == client.id) | (func.lower(func.trim(PurchaseOrder.client_name)) == old_key)
+        ).update({"client_id": client.id, "client_name": new_name}, synchronize_session=False)
+
+        db.query(Sale).filter(func.lower(func.trim(Sale.client_name)) == old_key).update(
+            {"client_name": new_name}, synchronize_session=False
+        )
+
+        db.query(Record).filter(
+            (Record.client_id == client.id) | (func.lower(func.trim(Record.client_name)) == old_key)
+        ).update({"client_id": client.id, "client_name": new_name}, synchronize_session=False)
+
+        db.query(WorkOrder).filter(
+            (WorkOrder.client_id == client.id) | (func.lower(func.trim(WorkOrder.client_name)) == old_key)
+        ).update({"client_id": client.id, "client_name": new_name}, synchronize_session=False)
+
+        db.query(WorkOrderSale).filter(func.lower(func.trim(WorkOrderSale.client_name)) == old_key).update(
+            {"client_name": new_name}, synchronize_session=False
+        )
+
+        db.query(CreditNote).filter(func.lower(func.trim(CreditNote.client_name)) == old_key).update(
+            {"client_name": new_name}, synchronize_session=False
+        )
+
+    db.commit()
+    db.refresh(client)
+
+    changes = []
+    if new_name != old_name:
+        changes.append(f"name '{old_name}' -> '{new_name}'")
+    if new_location != old_location:
+        changes.append(f"location '{old_location}' -> '{new_location}'")
+    if changes:
+        log_activity(
+            db,
+            "Client Updated",
+            "Client",
+            f"Updated client ({', '.join(changes)}).",
+            payload.updated_by or "System",
+            client.id,
+            entity_name=client.name,
+        )
+
+    order_count = db.query(func.count(PurchaseOrder.id)).filter(PurchaseOrder.client_name == client.name).scalar() or 0
+    total_purchases = db.query(func.sum(Sale.grand_total)).filter(Sale.client_name == client.name).scalar() or 0.0
+
+    return ClientOut(
+        id=client.id,
+        name=client.name,
+        location=client.location,
+        created_at=client.created_at,
+        order_count=order_count,
+        total_purchases=float(total_purchases),
     )
 
 

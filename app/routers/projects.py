@@ -3,7 +3,7 @@ from sqlalchemy.orm import Session
 from typing import List, Optional
 from app.database import get_db
 from app.models.models import Project, Client, WorkOrder
-from app.schemas.project import ProjectCreate, ProjectOut
+from app.schemas.project import ProjectCreate, ProjectUpdate, ProjectOut
 from app.utils.helpers import log_activity, normalize_client_name, normalize_project_name
 from app.utils.auth import require_admin_for_write
 from app.models.models import User
@@ -73,6 +73,73 @@ def create_project(payload: ProjectCreate, db: Session = Depends(get_db), curren
     db.commit()
     db.refresh(project)
     log_activity(db, "Project Created", "Project", f"Created project {project.name} for client {client.name}.", payload.created_by or "System", project.id, entity_name=project.name)
+    return project
+
+
+@router.put("/{project_id}", response_model=ProjectOut)
+def update_project(project_id: int, payload: ProjectUpdate, db: Session = Depends(get_db), current_user: User = Depends(require_admin_for_write)):
+    from sqlalchemy import func
+    from app.models.models import PurchaseOrder, Sale, WorkOrderSale, CreditNote
+
+    project = db.get(Project, project_id)
+    if not project:
+        raise HTTPException(status_code=404, detail="Project not found.")
+
+    old_name = project.name
+    new_name = payload.name.strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="Project name cannot be empty.")
+
+    if new_name.lower() != old_name.strip().lower():
+        conflict = db.query(Project).filter(
+            Project.id != project.id,
+            Project.client_id == project.client_id,
+            func.lower(func.trim(Project.name)) == new_name.lower()
+        ).first()
+        if conflict:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Another project with the name '{conflict.name}' already exists for this client. Use Merge instead."
+            )
+
+    project.name = new_name
+
+    if new_name != old_name:
+        old_key = old_name.strip().lower()
+        db.query(PurchaseOrder).filter(
+            (PurchaseOrder.project_id == project.id) | (func.lower(func.trim(PurchaseOrder.project)) == old_key)
+        ).update({"project_id": project.id, "project": new_name}, synchronize_session=False)
+
+        db.query(Sale).filter(func.lower(func.trim(Sale.project)) == old_key).update(
+            {"project": new_name}, synchronize_session=False
+        )
+
+        db.query(WorkOrder).filter(
+            (WorkOrder.project_id == project.id) | (func.lower(func.trim(WorkOrder.project)) == old_key)
+        ).update({"project_id": project.id, "project": new_name}, synchronize_session=False)
+
+        db.query(WorkOrderSale).filter(func.lower(func.trim(WorkOrderSale.project)) == old_key).update(
+            {"project": new_name}, synchronize_session=False
+        )
+
+        db.query(CreditNote).filter(func.lower(func.trim(CreditNote.project)) == old_key).update(
+            {"project": new_name}, synchronize_session=False
+        )
+
+    db.commit()
+    db.refresh(project)
+
+    if new_name != old_name:
+        log_activity(
+            db,
+            "Project Updated",
+            "Project",
+            f"Renamed project '{old_name}' -> '{new_name}'.",
+            payload.updated_by or "System",
+            project.id,
+            entity_name=project.name,
+        )
+
     return project
 
 @router.delete("/{project_id}", status_code=status.HTTP_204_NO_CONTENT)

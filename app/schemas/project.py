@@ -7,6 +7,10 @@ class ProjectCreate(BaseModel):
     client_name: str
     created_by: Optional[str] = None
 
+class ProjectUpdate(BaseModel):
+    name: str
+    updated_by: Optional[str] = None
+
 class ProjectOut(BaseModel):
     id: int
     name: str
