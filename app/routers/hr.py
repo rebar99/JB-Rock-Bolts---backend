@@ -28,7 +28,7 @@ from app.models.models import (
     User,
 )
 from app.routers.upload_helpers import make_excel_response, read_upload_bytes, save_upload_bytes, style_header_row
-from app.utils.auth import get_current_user
+from app.utils.auth import get_current_user, application_role
 from app import notifications
 
 router = APIRouter(prefix="/api/hr", tags=["HR Department"])
@@ -533,14 +533,13 @@ def hr_dashboard(
 # Employees
 # ─────────────────────────────────────────────
 
-def _require_hr_admin(current_user: User):
+def _require_hr_admin(current_user: User, db: Session):
     is_admin = bool(
         getattr(current_user, "is_super_admin", False)
-        or getattr(current_user, "is_admin", False)
-        or str(getattr(current_user, "role", "") or "").lower() in ("admin", "super_admin", "superadmin")
+        or application_role(current_user, db, "hr") == "admin"
     )
     if not is_admin:
-        raise HTTPException(403, "Only Admin or Super Admin can manage Group Names.")
+        raise HTTPException(403, "Only HR Admin or Super Admin can manage Group Names and Locations.")
 
 
 @router.get("/groups")
@@ -571,7 +570,7 @@ def create_hr_group(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_hr_admin(current_user)
+    _require_hr_admin(current_user, db)
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "Group Name cannot be empty.")
@@ -606,7 +605,7 @@ def update_hr_group(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_hr_admin(current_user)
+    _require_hr_admin(current_user, db)
     grp = db.get(HRGroup, group_id)
     if not grp:
         raise HTTPException(404, "Group Name not found.")
@@ -659,7 +658,7 @@ def delete_hr_group(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_hr_admin(current_user)
+    _require_hr_admin(current_user, db)
     grp = db.get(HRGroup, group_id)
     if not grp:
         raise HTTPException(404, "Group Name not found.")
@@ -742,7 +741,7 @@ def create_hr_location(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_hr_admin(current_user)
+    _require_hr_admin(current_user, db)
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "Location cannot be empty.")
@@ -777,7 +776,7 @@ def update_hr_location(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_hr_admin(current_user)
+    _require_hr_admin(current_user, db)
     loc = db.get(HRLocation, location_id)
     if not loc:
         raise HTTPException(404, "Location not found.")
@@ -830,7 +829,7 @@ def delete_hr_location(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    _require_hr_admin(current_user)
+    _require_hr_admin(current_user, db)
     loc = db.get(HRLocation, location_id)
     if not loc:
         raise HTTPException(404, "Location not found.")
