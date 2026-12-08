@@ -437,6 +437,78 @@ async def lifespan(app: FastAPI):
             except Exception:
                 pass
 
+            # Idempotent startup repair: link any unlinked active Credit Notes
+            # to their matching Sale/WorkOrderSale by invoice_number, populate
+            # missing original_qty, and recalculate affected PO/WO quantities.
+            try:
+                from sqlalchemy.orm import joinedload as _jl
+                from app.database import SessionLocal as _SessionLocal
+                from app.models.models import CreditNote as _CN, Sale as _Sale, WorkOrderSale as _WOSale, PurchaseOrder as _PO, WorkOrder as _WO
+                from app.utils.helpers import recalc_po_delivered_quantities as _recalc_po, recalc_wo_completed_quantities as _recalc_wo
+                from sqlalchemy import func as _func
+
+                _db = _SessionLocal()
+                try:
+                    _unlinked = (
+                        _db.query(_CN)
+                        .options(_jl(_CN.items))
+                        .filter(_CN.is_deleted == False, _CN.sale_id.is_(None), _CN.wo_sale_id.is_(None), _CN.invoice_number.isnot(None))
+                        .all()
+                    )
+                    _po_ids = set()
+                    _wo_ids = set()
+                    _changed = False
+                    for _cn in _unlinked:
+                        _inv = (_cn.invoice_number or "").strip()
+                        if not _inv:
+                            continue
+                        _stype = (_cn.sale_type or "").upper()
+                        if _stype == "PO":
+                            _s = _db.query(_Sale).options(_jl(_Sale.items)).filter(_func.lower(_func.trim(_Sale.invoice_number)) == _inv.lower(), _Sale.is_deleted == False).first()
+                            if not _s and "/" not in _inv:
+                                _ms = _db.query(_Sale).options(_jl(_Sale.items)).filter(_Sale.invoice_number.ilike(f"{_inv}/%"), _Sale.is_deleted == False).all()
+                                if len(_ms) == 1:
+                                    _s = _ms[0]
+                            if _s:
+                                _cn.sale_id = _s.id
+                                _changed = True
+                                _omap = {(si.item or "").strip().lower(): float(si.quantity or 0) for si in _s.items}
+                                for _ci in _cn.items:
+                                    if float(_ci.original_qty or 0) == 0:
+                                        _k = (_ci.item or "").strip().lower()
+                                        if _k in _omap:
+                                            _ci.original_qty = _omap[_k]
+                                if _s.po_id:
+                                    _po_ids.add(_s.po_id)
+                        elif _stype == "WO":
+                            _ws = _db.query(_WOSale).options(_jl(_WOSale.items)).filter(_func.lower(_func.trim(_WOSale.invoice_number)) == _inv.lower(), _WOSale.is_deleted == False).first()
+                            if _ws:
+                                _cn.wo_sale_id = _ws.id
+                                _changed = True
+                                _omap = {(si.item or "").strip().lower(): float(si.quantity or 0) for si in _ws.items}
+                                for _ci in _cn.items:
+                                    if float(_ci.original_qty or 0) == 0:
+                                        _k = (_ci.item or "").strip().lower()
+                                        if _k in _omap:
+                                            _ci.original_qty = _omap[_k]
+                                if _ws.wo_id:
+                                    _wo_ids.add(_ws.wo_id)
+                    if _changed:
+                        _db.flush()
+                        for _pid in _po_ids:
+                            _po = _db.query(_PO).options(_jl(_PO.line_items)).filter(_PO.id == _pid).first()
+                            if _po:
+                                _recalc_po(_db, _po)
+                        for _wid in _wo_ids:
+                            _wo = _db.query(_WO).options(_jl(_WO.line_items)).filter(_WO.id == _wid).first()
+                            if _wo:
+                                _recalc_wo(_db, _wo)
+                        _db.commit()
+                finally:
+                    _db.close()
+            except Exception as _cn_err:
+                logger.warning(f"Credit notes startup link repair: {_cn_err}")
+
             # Store Purchase material ledger fields. Existing item masters and
             # balances are intentionally retained; the new columns merely add
             # receipt, valuation and issue-history capability.

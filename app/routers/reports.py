@@ -648,15 +648,29 @@ def get_report(
     # Pre-fetch active CN totals per sale_id so each invoice row shows its
     # net amount (invoice amount minus credit notes issued against it).
     sale_ids = [s.id for s in sales]
+    inv_to_sale_id = {
+        (s.invoice_number or "").strip().lower(): s.id
+        for s in sales
+        if (s.invoice_number or "").strip()
+    }
     cn_by_sale: dict[int, float] = {}
     cn_qty_by_sale: dict[int, float] = {}
     cn_nums_by_sale: dict[int, list[str]] = {}
+    matched_unlinked_cn_ids: set[int] = set()
     if sale_ids:
+        from sqlalchemy import or_ as _or, func as _func
+        inv_keys = list(inv_to_sale_id.keys())
+        cn_filter = [CreditNote.sale_id.in_(sale_ids)]
+        if inv_keys:
+            cn_filter.append(
+                (CreditNote.sale_id.is_(None))
+                & (_func.lower(_func.trim(CreditNote.invoice_number)).in_(inv_keys))
+            )
         cn_records = (
             db.query(CreditNote)
             .options(joinedload(CreditNote.items))
             .filter(
-                CreditNote.sale_id.in_(sale_ids),
+                _or(*cn_filter),
                 CreditNote.sale_type == "PO",
                 CreditNote.is_deleted == False,
                 CreditNote.status != "Cancelled",
@@ -666,6 +680,12 @@ def get_report(
         )
         for cn in cn_records:
             sid = cn.sale_id
+            if not sid and cn.invoice_number:
+                sid = inv_to_sale_id.get(cn.invoice_number.strip().lower())
+                if sid:
+                    matched_unlinked_cn_ids.add(cn.id)
+            if not sid:
+                continue
             cn_by_sale[sid] = cn_by_sale.get(sid, 0.0) + float(cn.total_amount or 0)
             cn_qty_by_sale[sid] = cn_qty_by_sale.get(sid, 0.0) + sum(
                 abs(float(it.credit_qty or 0)) for it in (cn.items or [])
@@ -743,7 +763,11 @@ def get_report(
     cn_client_cond = _build_client_filter(CreditNote.client_name, client)
     if cn_client_cond is not None:
         cn_q = cn_q.filter(cn_client_cond)
-    total_revenue -= sum(float(cn.total_amount or 0) for cn in cn_q.all())
+    total_revenue -= sum(
+        float(cn.total_amount or 0)
+        for cn in cn_q.all()
+        if cn.id not in matched_unlinked_cn_ids
+    )
 
     record_count = len(sales)
     avg_order_value = total_revenue / record_count if record_count else 0
