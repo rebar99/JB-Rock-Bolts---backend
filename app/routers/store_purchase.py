@@ -2611,38 +2611,40 @@ def _approval_levels_for_level(db: Session, level: POApprovalLevel):
 
 
 def _stage_signature_configs(level_group):
-
-
-
     first_configs = [lv for lv in level_group if lv.checked_by_user_id]
-
-
-
     final_configs = [lv for lv in level_group if lv.approved_by_user_id]
-
-
-
     first_ids = {lv.checked_by_user_id for lv in first_configs}
-
-
-
     final_ids = {lv.approved_by_user_id for lv in final_configs}
-
-
-
     if len(first_ids) > 1 or len(final_ids) > 1:
-
-
-
         raise HTTPException(status_code=422, detail="A matching amount slab has conflicting Approved By or Final Approved By users. Please correct the PO signature configuration.")
 
+    first_config = first_configs[0] if first_configs else None
+    final_config = final_configs[0] if final_configs else None
+    first_id = next(iter(first_ids), None)
+    final_id = next(iter(final_ids), None)
 
+    # Fallback to level.approvers when checked_by_user_id / approved_by_user_id
+    # are not explicitly set on the slab.
+    ordered_approvers = []
+    seen = set()
+    for lv in level_group:
+        for link in sorted(getattr(lv, "approvers", []) or [], key=lambda x: x.id or 0):
+            if link.user_id and link.user_id not in seen:
+                seen.add(link.user_id)
+                ordered_approvers.append(link.user_id)
 
-    return (first_configs[0] if first_configs else None, next(iter(first_ids), None),
+    if not first_id:
+        for uid in ordered_approvers:
+            if uid != final_id:
+                first_id = uid
+                break
+    if not final_id:
+        for uid in reversed(ordered_approvers):
+            if uid != first_id:
+                final_id = uid
+                break
 
-
-
-            final_configs[0] if final_configs else None, next(iter(final_ids), None))
+    return (first_config, first_id, final_config, final_id)
 
 
 
@@ -5668,6 +5670,64 @@ def issue_item(item_id: int, payload: IssuePayload, user: User = Depends(store_a
 
 
     return {"item": _item_response(item), "transaction": _transaction_response(tx)}
+
+
+@router.delete("/inventory/transactions/{tx_id}")
+def delete_issue_transaction(
+    tx_id: int,
+    user: User = Depends(store_admin),
+    db: Session = Depends(get_db),
+):
+    tx = db.get(StorePurchaseStockTransaction, tx_id)
+    if not tx:
+        raise HTTPException(status_code=404, detail="Transaction not found.")
+    if tx.transaction_type != "ISSUE":
+        raise HTTPException(status_code=400, detail="Only ISSUE transactions can be deleted.")
+
+    item = db.get(StorePurchaseItem, tx.item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Material not found.")
+
+    deleted_qty = float(tx.quantity or 0)
+    issued_to = tx.issued_to or tx.required_for or "Issued"
+
+    # Update issued_quantity explicitly so even deleting the last ISSUE sets it to 0
+    item.issued_quantity = max(0.0, round(float(item.issued_quantity or 0) - deleted_qty, 4))
+
+    # Restore stock_items quantities if multiple sub-batches exist
+    if len(item.stock_items) > 1 and deleted_qty > 0:
+        rem_restore = deleted_qty
+        for si in sorted(item.stock_items, key=lambda row: row.id, reverse=True):
+            if rem_restore <= 0:
+                break
+            si_issued = max(0.0, float(si.issued_quantity or 0))
+            give_back = min(si_issued, rem_restore)
+            if give_back > 0:
+                si.issued_quantity = round(si_issued - give_back, 4)
+                si.available_quantity = round(float(si.available_quantity or 0) + give_back, 4)
+                rem_restore = round(rem_restore - give_back, 4)
+
+    db.delete(tx)
+    db.flush()
+    _recalculate_item_weighted_average(db, item.id)
+    db.commit()
+    db.refresh(item)
+
+    log_activity(
+        db,
+        "Stock Issue Deleted",
+        "StoreInventory",
+        f"Deleted issue of {deleted_qty:g} unit(s) of '{item.name}' (issued to {issued_to}) and restored quantity to inventory.",
+        user.name,
+        entity_id=item.id,
+        entity_name=item.name,
+        workspace="Store",
+    )
+
+    return {
+        "detail": f"Issue of {deleted_qty:g} unit(s) deleted and restored to inventory.",
+        "item": _item_response(item),
+    }
 
 
 
@@ -9431,6 +9491,12 @@ def delete_order(order_id: int, user: User = Depends(store_user), db: Session = 
 
     if not order or order.is_deleted: raise HTTPException(status_code=404, detail="Purchase Order not found.")
 
+    if getattr(order, "short_closed", False) or order.status == "Short Closed":
+        raise HTTPException(
+            status_code=400,
+            detail="Cannot delete a Short Closed Purchase Order.",
+        )
+
     # Block delete if active material receipts exist for this PO
     active_receipts = db.query(StorePurchaseMaterialReceipt).filter(
         StorePurchaseMaterialReceipt.order_id == order.id,
@@ -10082,6 +10148,83 @@ def complete_order(order_id: int, user: User = Depends(store_admin), db: Session
     return _order_response(order, db=db)
 
 
+class StorePOShortClosePayload(BaseModel):
+    reason: str
+
+
+@router.post("/purchase-orders/{order_id}/short-close")
+def short_close_order(
+    order_id: int,
+    payload: StorePOShortClosePayload,
+    user: User = Depends(store_admin),
+    db: Session = Depends(get_db),
+):
+    """Short close a Store Purchase Order with a mandatory reason and notify the 2 approvers."""
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(status_code=400, detail="Short close reason is required.")
+
+    order = db.get(StorePurchaseOrder, order_id)
+    if not order or order.is_deleted:
+        raise HTTPException(status_code=404, detail="Purchase Order not found.")
+    if getattr(order, "short_closed", False) or order.status == "Short Closed":
+        raise HTTPException(status_code=409, detail="Purchase Order is already Short Closed.")
+    if order.status == "Completed":
+        raise HTTPException(status_code=409, detail="Completed Purchase Order cannot be Short Closed.")
+
+    actor = user.name or user.email or "Admin"
+    order.short_closed = True
+    order.short_closed_at = datetime.utcnow()
+    order.short_closed_by = actor
+    order.short_closed_reason = reason
+    order.status = "Short Closed"
+
+    db.add(StorePurchaseOrderActivity(
+        order_id=order.id,
+        action="Short Closed",
+        details=f"Purchase Order short closed. Reason: {reason}",
+        performed_by=actor,
+    ))
+
+    # Notify the approvers (both persons who gave approval)
+    approver_user_ids = {
+        a.approver_id
+        for a in (order.approvals or [])
+        if a.approver_id and a.action == "Approved"
+    }
+    if not approver_user_ids:
+        # Fallback: check level approvers if approval rows don't have action="Approved"
+        approver_user_ids = {
+            a.approver_id
+            for a in (order.approvals or [])
+            if a.approver_id
+        }
+
+    notif_title = f"PO Short Closed — {order.order_number}"
+    notif_msg = (
+        f"Purchase Order {order.order_number} ({order.supplier}) has been Short Closed by {actor}. "
+        f"Reason: {reason}"
+    )
+    for uid in approver_user_ids:
+        _notify_po_user(uid, notif_title, notif_msg, order, db=db)
+
+    db.commit()
+    db.refresh(order)
+
+    log_activity(
+        db,
+        "Store PO Short Closed",
+        "StorePurchaseOrder",
+        f"Store PO {order.order_number} short closed by {actor}. Reason: {reason}",
+        actor,
+        entity_id=order.id,
+        entity_name=order.order_number,
+        workspace="Store",
+    )
+
+    return _order_response(order, db=db)
+
+
 
 
 
@@ -10517,6 +10660,10 @@ def _order_response(order: StorePurchaseOrder, db=None):
 
 
         "status": order.status, "po_type": order.po_type, "company": getattr(order, "company", "RE-Bar Couplers India Private Limited") or "RE-Bar Couplers India Private Limited", "created_at": order.created_at, "created_by": order.created_by,
+        "short_closed": bool(getattr(order, "short_closed", False)),
+        "short_closed_at": getattr(order, "short_closed_at", None),
+        "short_closed_by": getattr(order, "short_closed_by", None),
+        "short_closed_reason": getattr(order, "short_closed_reason", None),
 
 
 

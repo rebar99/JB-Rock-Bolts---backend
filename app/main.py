@@ -644,12 +644,16 @@ async def lifespan(app: FastAPI):
                     except Exception:
                         pass
 
-            # Soft-delete columns for store_purchase_orders
+            # Soft-delete and short-close columns for store_purchase_orders
             for col, dtype in [
                 ("is_deleted", "BOOLEAN NOT NULL DEFAULT FALSE"),
                 ("deleted_at", "DATETIME NULL"),
                 ("deleted_by", "VARCHAR(100) NULL"),
                 ("permanent_delete_at", "DATETIME NULL"),
+                ("short_closed", "BOOLEAN NOT NULL DEFAULT FALSE"),
+                ("short_closed_at", "DATETIME NULL"),
+                ("short_closed_by", "VARCHAR(100) NULL"),
+                ("short_closed_reason", "TEXT NULL"),
             ]:
                 try:
                     conn.execute(text(f"SELECT {col} FROM store_purchase_orders LIMIT 1"))
