@@ -71,6 +71,8 @@ class PurchaseOrderBase(BaseModel):
     payment_terms: Optional[str] = None
     po_date: Optional[datetime] = None
     validity_date: Optional[datetime] = None
+    ship_to: Optional[str] = None
+    bill_to: Optional[str] = None
     file_url: Optional[str] = None
     remark: Optional[str] = None
 
@@ -90,6 +92,8 @@ class PurchaseOrderUpdate(BaseModel):
     payment_terms: Optional[str] = None
     po_date: Optional[datetime] = None
     validity_date: Optional[datetime] = None
+    ship_to: Optional[str] = None
+    bill_to: Optional[str] = None
     file_url: Optional[str] = None
     remark: Optional[str] = None
     last_updated_by: Optional[str] = None

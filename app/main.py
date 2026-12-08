@@ -150,14 +150,19 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     pass
 
-            # Safely migrate work_orders.file_url
-            try:
-                conn.execute(text("SELECT file_url FROM work_orders LIMIT 1"))
-            except Exception:
+            # Safely migrate work_orders.file_url / ship_to / bill_to
+            for wo_col, wo_dtype in [
+                ("file_url", "VARCHAR(500) NULL"),
+                ("ship_to", "TEXT NULL"),
+                ("bill_to", "TEXT NULL"),
+            ]:
                 try:
-                    conn.execute(text("ALTER TABLE work_orders ADD COLUMN file_url VARCHAR(500) NULL"))
+                    conn.execute(text(f"SELECT {wo_col} FROM work_orders LIMIT 1"))
                 except Exception:
-                    pass
+                    try:
+                        conn.execute(text(f"ALTER TABLE work_orders ADD COLUMN {wo_col} {wo_dtype}"))
+                    except Exception:
+                        pass
 
             # Safely migrate purchase_orders.freight_gst_type
             try:
@@ -177,10 +182,12 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     pass
 
-            # Safely migrate purchase_orders.po_date / validity_date
+            # Safely migrate purchase_orders.po_date / validity_date / ship_to / bill_to
             for pd_col, pd_dtype in [
                 ("po_date", "DATETIME NULL"),
                 ("validity_date", "DATETIME NULL"),
+                ("ship_to", "TEXT NULL"),
+                ("bill_to", "TEXT NULL"),
             ]:
                 try:
                     conn.execute(text(f"SELECT {pd_col} FROM purchase_orders LIMIT 1"))

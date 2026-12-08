@@ -73,6 +73,8 @@ class WorkOrderBase(BaseModel):
     priority: Optional[str] = "Medium"
     start_date: Optional[datetime] = None
     target_completion_date: Optional[datetime] = None
+    ship_to: Optional[str] = None
+    bill_to: Optional[str] = None
     remarks: Optional[str] = None
     status: Optional[str] = "Pending"
     file_url: Optional[str] = None
@@ -95,6 +97,8 @@ class WorkOrderUpdate(BaseModel):
     priority: Optional[str] = None
     start_date: Optional[datetime] = None
     target_completion_date: Optional[datetime] = None
+    ship_to: Optional[str] = None
+    bill_to: Optional[str] = None
     remarks: Optional[str] = None
     status: Optional[str] = None
     file_url: Optional[str] = None

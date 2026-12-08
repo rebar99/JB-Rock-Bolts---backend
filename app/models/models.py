@@ -624,6 +624,8 @@ class PurchaseOrder(Base):
     payment_terms = Column(String(100), nullable=True)
     po_date = Column(DateTime, nullable=True)
     validity_date = Column(DateTime, nullable=True)
+    ship_to = Column(Text, nullable=True)
+    bill_to = Column(Text, nullable=True)
     file_url = Column(String(500), nullable=True)
     remark = Column(Text, nullable=True)
     short_closed = Column(Boolean, default=False, nullable=False)
@@ -1066,6 +1068,8 @@ class WorkOrder(Base):
     unit_price = Column(Float, nullable=False, default=0)
     gst = Column(String(20), nullable=True, default="0")
     freight = Column(Float, nullable=False, default=0)
+    ship_to = Column(Text, nullable=True)
+    bill_to = Column(Text, nullable=True)
     file_url = Column(String(500), nullable=True)
 
     work_description = Column(Text, nullable=True)
