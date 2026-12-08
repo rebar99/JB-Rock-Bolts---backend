@@ -648,28 +648,38 @@ def get_report(
     # Pre-fetch active CN totals per sale_id so each invoice row shows its
     # net amount (invoice amount minus credit notes issued against it).
     sale_ids = [s.id for s in sales]
-    cn_by_sale: dict = {}
+    cn_by_sale: dict[int, float] = {}
+    cn_qty_by_sale: dict[int, float] = {}
+    cn_nums_by_sale: dict[int, list[str]] = {}
     if sale_ids:
-        from sqlalchemy import func as _func
-        cn_rows_q = (
-            db.query(CreditNote.sale_id, _func.sum(CreditNote.total_amount))
+        cn_records = (
+            db.query(CreditNote)
+            .options(joinedload(CreditNote.items))
             .filter(
                 CreditNote.sale_id.in_(sale_ids),
                 CreditNote.sale_type == "PO",
                 CreditNote.is_deleted == False,
                 CreditNote.status != "Cancelled",
             )
-            .group_by(CreditNote.sale_id)
+            .order_by(CreditNote.id.asc())
             .all()
         )
-        for sale_id, cn_total in cn_rows_q:
-            cn_by_sale[sale_id] = float(cn_total or 0)
+        for cn in cn_records:
+            sid = cn.sale_id
+            cn_by_sale[sid] = cn_by_sale.get(sid, 0.0) + float(cn.total_amount or 0)
+            cn_qty_by_sale[sid] = cn_qty_by_sale.get(sid, 0.0) + sum(
+                abs(float(it.credit_qty or 0)) for it in (cn.items or [])
+            )
+            if cn.cn_number:
+                cn_nums_by_sale.setdefault(sid, []).append(cn.cn_number)
 
     rows = []
     total_revenue = 0
     for s in sales:
         po = s.purchase_order
         dispatched_qty = round(sum(item.quantity for item in s.items), 10)
+        credited_qty = round(cn_qty_by_sale.get(s.id, 0.0), 10)
+        remaining_qty = round(max(0.0, dispatched_qty - credited_qty), 10)
         total_qty = round(float(po.total_qty if po else 0), 10)
         pending_qty = round(float(po.pending_quantity if po else 0), 10)
 
@@ -703,11 +713,15 @@ def get_report(
             subtotal=taxable_amount,
             gst_amount=total_gst,
             freight=float(s.freight or 0),
+            original_amount=gross_price,
             credit_note_amount=cn_amount,
+            credit_note_numbers=", ".join(cn_nums_by_sale.get(s.id, [])) or None,
             payment_status=s.payment_status.value if hasattr(s.payment_status, 'value') else str(s.payment_status),
             delivery_status="Dispatched",
             payment_note=s.payment_note,
             dispatched_qty=dispatched_qty,
+            credited_qty=credited_qty,
+            remaining_qty=remaining_qty,
             total_qty=total_qty,
             pending_qty=pending_qty,
             uom=po.uom if po else "Nos",

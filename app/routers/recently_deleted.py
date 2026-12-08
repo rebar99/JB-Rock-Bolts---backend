@@ -335,6 +335,19 @@ def restore_record(
         obj.deleted_by = None
         obj.permanent_delete_at = None
         obj.status = "Issued"
+        db.flush()
+        if obj.sale_type == "PO" and obj.sale_id:
+            s = db.query(Sale).filter(Sale.id == obj.sale_id).first()
+            if s and s.po_id:
+                po = db.query(PurchaseOrder).filter(PurchaseOrder.id == s.po_id).first()
+                if po:
+                    recalc_po_delivered_quantities(db, po)
+        elif obj.sale_type == "WO" and obj.wo_sale_id:
+            ws = db.query(WorkOrderSale).filter(WorkOrderSale.id == obj.wo_sale_id).first()
+            if ws and ws.wo_id:
+                wo = db.query(WorkOrder).filter(WorkOrder.id == ws.wo_id).first()
+                if wo:
+                    recalc_wo_completed_quantities(db, wo)
         db.commit()
         db.refresh(obj)
         log_activity(db, "Credit Note Restored", "CreditNote",

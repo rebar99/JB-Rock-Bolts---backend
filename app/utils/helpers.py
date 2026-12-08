@@ -402,7 +402,7 @@ def recalc_po_delivered_quantities(db: Session, po) -> None:
             db.query(SaleItem.line_item_id, func.sum(CreditNoteItem.credit_qty))
             .join(CreditNote, CreditNoteItem.credit_note_id == CreditNote.id)
             .join(Sale, CreditNote.sale_id == Sale.id)
-            .join(SaleItem, (SaleItem.sale_id == Sale.id) & (SaleItem.item == CreditNoteItem.item))
+            .join(SaleItem, (SaleItem.sale_id == Sale.id) & (func.lower(func.trim(SaleItem.item)) == func.lower(func.trim(CreditNoteItem.item))))
             .filter(
                 CreditNote.sale_type == "PO",
                 CreditNote.is_deleted == False,
@@ -501,7 +501,7 @@ def recalc_wo_completed_quantities(db: Session, wo) -> None:
             db.query(WorkOrderSaleItem.line_item_id, func.sum(CreditNoteItem.credit_qty))
             .join(CreditNote, CreditNoteItem.credit_note_id == CreditNote.id)
             .join(WorkOrderSale, CreditNote.wo_sale_id == WorkOrderSale.id)
-            .join(WorkOrderSaleItem, (WorkOrderSaleItem.sale_id == WorkOrderSale.id) & (WorkOrderSaleItem.item == CreditNoteItem.item))
+            .join(WorkOrderSaleItem, (WorkOrderSaleItem.sale_id == WorkOrderSale.id) & (func.lower(func.trim(WorkOrderSaleItem.item)) == func.lower(func.trim(CreditNoteItem.item))))
             .filter(
                 CreditNote.sale_type == "WO",
                 CreditNote.is_deleted == False,

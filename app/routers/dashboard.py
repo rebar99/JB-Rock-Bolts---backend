@@ -527,7 +527,7 @@ def get_recent_sales(limit: int = 6, gst: int = 1, db: Session = Depends(get_db)
             id=cast(int, r.id), client_name=cast(str, r.client_name) or "Unknown Client",
             product=r.items_display, price=price,
             payment_status=r.payment_status.value if hasattr(r.payment_status, "value") else str(r.payment_status),
-            delivery_status=r.delivery_status or "Not Delivered",
+            delivery_status=r.delivery_status if r.delivery_status == "Delivered" else "—",
             date=sale_date.isoformat() if sale_date else "",
             invoice_number=cast(str, r.invoice_number) if r.invoice_number else None,
             po_number=cast(str, r.wo_number) if r.wo_number else None, sale_type="WO",

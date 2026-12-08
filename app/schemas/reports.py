@@ -23,11 +23,15 @@ class ReportRow(BaseModel):
     subtotal: float = 0
     gst_amount: float = 0
     freight: float = 0
+    original_amount: float = 0
     credit_note_amount: float = 0
+    credit_note_numbers: Optional[str] = None
     payment_status: str
     delivery_status: str
     payment_note: Optional[str] = None
     dispatched_qty: float = 0
+    credited_qty: float = 0
+    remaining_qty: float = 0
     total_qty: float = 0
     pending_qty: float = 0
     uom: str = "Nos"
