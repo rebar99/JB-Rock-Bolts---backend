@@ -819,6 +819,7 @@ async def lifespan(app: FastAPI):
                 ("gender", "VARCHAR(20) NULL"),
                 ("marital_status", "VARCHAR(30) NULL"),
                 ("email", "VARCHAR(150) NULL"),
+                ("weekly_off_day", "VARCHAR(20) NULL DEFAULT 'Sunday'"),
             ]:
                 try:
                     conn.execute(text(f"SELECT {col} FROM hr_employees LIMIT 1"))

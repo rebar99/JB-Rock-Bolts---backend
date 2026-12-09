@@ -139,6 +139,7 @@ def _employee_to_dict(emp: HREmployee, detail: bool = False) -> dict:
         "starting_salary": float(emp.starting_salary or 0),
         "present_salary": float(emp.present_salary or 0),
         "location": emp.location,
+        "weekly_off_day": getattr(emp, "weekly_off_day", None) or "Sunday",
         "qualification": emp.qualification,
         "qualification_doc_url": emp.qualification_doc_url if detail else None,
         "aadhaar_number": emp.aadhaar_number if detail else _mask_aadhaar(emp.aadhaar_number),
@@ -183,6 +184,7 @@ class EmployeeCreate(BaseModel):
     starting_salary: Optional[float] = 0
     present_salary: Optional[float] = 0
     location: Optional[str] = None
+    weekly_off_day: Optional[str] = "Sunday"
     qualification: Optional[str] = None
     qualification_doc_url: Optional[str] = None
     aadhaar_number: Optional[str] = None
@@ -1071,6 +1073,7 @@ def update_employee(
         "father_name": "Father Name",
         "designation": "Designation",
         "location": "Location",
+        "weekly_off_day": "Weekly Off Day",
         "mobile": "Mobile",
         "email": "Email",
         "date_of_birth": "DOB",
@@ -1329,6 +1332,7 @@ def get_monthly_attendance(
             "name": emp.name,
             "designation": emp.designation,
             "location": emp.location,
+            "weekly_off_day": getattr(emp, "weekly_off_day", None) or "Sunday",
             "group_name": getattr(emp, "group_name", None),
             "is_active": emp.is_active,
             "inactive_date": inact.isoformat() if inact else None,
@@ -1800,6 +1804,7 @@ def _build_performance_report(
             "name": emp.name,
             "designation": emp.designation,
             "location": emp.location,
+            "weekly_off_day": getattr(emp, "weekly_off_day", None) or "Sunday",
             "group_name": getattr(emp, "group_name", None),
             "is_active": emp.is_active,
         }
@@ -1931,6 +1936,7 @@ def _build_performance_report(
             "name": emp.name,
             "designation": emp.designation,
             "location": emp.location,
+            "weekly_off_day": getattr(emp, "weekly_off_day", None) or "Sunday",
             "group_name": getattr(emp, "group_name", None),
             "is_active": emp.is_active,
             "present_only": p_count,

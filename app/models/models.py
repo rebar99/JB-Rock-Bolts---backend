@@ -1517,6 +1517,7 @@ class HREmployee(Base):
     starting_salary = Column(Numeric(12, 2), default=0)
     present_salary = Column(Numeric(12, 2), default=0)
     location = Column(String(100))
+    weekly_off_day = Column(String(20), nullable=True, default="Sunday")
     qualification = Column(String(200))
     qualification_doc_url = Column(String(500))
     aadhaar_number = Column(String(12))
