@@ -35,6 +35,8 @@ from app.routers import recently_deleted
 from app.routers import credit_notes
 from app.routers import application_access
 from app.routers import store_purchase
+from app.routers import store_group_stock_report
+from app.routers import store_report_signatures
 from app.routers import accounts
 from app.routers import hr
 from app.routers import data_verification
@@ -130,6 +132,34 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     pass
                     
+            # Safely ensure store_report_signatories.user_id is nullable for default role slots
+            try:
+                conn.execute(text("ALTER TABLE store_report_signatories MODIFY COLUMN user_id INT NULL"))
+            except Exception:
+                pass
+            for col, dtype in [
+                ("verify_start_day", "INT NULL"),
+                ("verify_end_day", "INT NULL"),
+            ]:
+                try:
+                    conn.execute(text(f"SELECT {col} FROM store_report_signatories LIMIT 1"))
+                except Exception:
+                    try:
+                        conn.execute(text(f"ALTER TABLE store_report_signatories ADD COLUMN {col} {dtype}"))
+                    except Exception:
+                        pass
+            for col, dtype in [
+                ("target_signatory_id", "INT NULL"),
+                ("target_label", "VARCHAR(200) NULL"),
+            ]:
+                try:
+                    conn.execute(text(f"SELECT {col} FROM store_report_verification_date_audit LIMIT 1"))
+                except Exception:
+                    try:
+                        conn.execute(text(f"ALTER TABLE store_report_verification_date_audit ADD COLUMN {col} {dtype}"))
+                    except Exception:
+                        pass
+
             # Safely add constraints to purchase_orders
             try:
                 conn.execute(text("ALTER TABLE purchase_orders ADD CONSTRAINT fk_po_client FOREIGN KEY (client_id) REFERENCES clients(id)"))
@@ -829,10 +859,11 @@ async def lifespan(app: FastAPI):
                     except Exception as _e:
                         logger.warning(f"Could not add {col} to hr_employees: {_e}")
 
-            # Safely migrate hr_attendance columns (Overtime OT)
+            # Safely migrate hr_attendance columns (Overtime OT & leave_duration)
             for col, dtype in [
                 ("ot_hours", "FLOAT NULL DEFAULT NULL"),
                 ("ot_remarks", "TEXT NULL DEFAULT NULL"),
+                ("leave_duration", "FLOAT NULL DEFAULT NULL"),
             ]:
                 try:
                     conn.execute(text(f"SELECT {col} FROM hr_attendance LIMIT 1"))
@@ -1491,6 +1522,8 @@ app.include_router(recently_deleted.router)
 app.include_router(credit_notes.router)
 app.include_router(application_access.router)
 app.include_router(store_purchase.router)
+app.include_router(store_group_stock_report.router)
+app.include_router(store_report_signatures.router)
 app.include_router(accounts.router)
 app.include_router(hr.router)
 app.include_router(data_verification.router)

@@ -19,7 +19,9 @@ from app.models.models import (
     HRAttendanceClose,
     HRAttendanceTrackedEmployee,
     HREmployee,
+    HREmployeeLeaveAccount,
     HRGroup,
+    HRLeaveTransaction,
     HRLocation,
     HRSalary,
     HRSalaryAudit,
@@ -27,6 +29,7 @@ from app.models.models import (
     SystemLog,
     User,
 )
+from app.services import hr_leave
 from app.routers.upload_helpers import make_excel_response, read_upload_bytes, save_upload_bytes, style_header_row
 from app.utils.auth import get_current_user, application_role
 from app import notifications
@@ -37,7 +40,7 @@ router = APIRouter(prefix="/api/hr", tags=["HR Department"])
 # Helpers
 # ─────────────────────────────────────────────
 
-VALID_STATUSES = {"P", "A", "H", "HD", "HOL", "HP", "L", "PL", "CL", "UL", "WO", "TR"}
+VALID_STATUSES = {"P", "A", "H", "HD", "HOL", "HP", "L", "PL", "CL", "CCL", "UL", "WO", "TR"}
 
 DEFAULT_SALARY_CONFIG = [
     ("working_days_per_month", "26", "Working days considered for full salary calculation"),
@@ -216,6 +219,7 @@ class AttendanceMark(BaseModel):
     employee_id: int
     attendance_date: date
     status: str
+    leave_duration: Optional[float] = None
 
 
 class BulkAttendanceMark(BaseModel):
@@ -1289,8 +1293,11 @@ def get_monthly_attendance(
     ).all()
     att_map: dict = {}
     ot_map: dict = {}   # employee_id → {day → ot_hours}
+    leave_duration_map: dict = {}  # employee_id → {day → leave_duration}
     for rec in att_records:
         att_map.setdefault(rec.employee_id, {})[rec.attendance_date.day] = rec.status
+        if rec.status in ("PL", "L", "CCL") and getattr(rec, "leave_duration", None) is not None:
+            leave_duration_map.setdefault(rec.employee_id, {})[rec.attendance_date.day] = float(rec.leave_duration)
         if rec.ot_hours and rec.ot_hours > 0:
             ot_map.setdefault(rec.employee_id, {})[rec.attendance_date.day] = {
                 "ot_hours": rec.ot_hours,
@@ -1313,7 +1320,7 @@ def get_monthly_attendance(
             if ((year > inact.year) or (year == inact.year and month > inact.month)) and not emp_att:
                 continue
 
-        counts = {"P": 0, "A": 0, "H": 0, "HD": 0, "HOL": 0, "HP": 0, "PL": 0, "CL": 0, "UL": 0, "TR": 0, "WO": 0, "L": 0}
+        counts = {"P": 0, "A": 0, "H": 0, "HD": 0, "HOL": 0, "HP": 0, "PL": 0, "CL": 0, "CCL": 0, "UL": 0, "TR": 0, "WO": 0, "L": 0}
         for s in emp_att.values():
             if s in counts:
                 counts[s] += 1
@@ -1338,6 +1345,7 @@ def get_monthly_attendance(
             "inactive_date": inact.isoformat() if inact else None,
             "date_of_joining": doj.isoformat() if doj else None,
             "attendance": emp_att,
+            "leave_durations": leave_duration_map.get(emp.id, {}),
             "ot": emp_ot,
             "total_ot_hours": total_ot_hours if "total_ot_hours" in dir() else 0,
             "summary": counts,
@@ -1361,15 +1369,27 @@ def mark_attendance(
     current_user: User = Depends(get_current_user),
 ):
     if payload.attendance_date > date.today():
-        raise HTTPException(400, "Future dates ki attendance mark nahi ki ja sakti. Sirf aaj ya pichli dates allow hain.")
+        raise HTTPException(400, "Attendance cannot be marked for future dates. Only up to today is allowed.")
     if payload.status in ("CLEAR", "", "NONE"):
         existing = db.query(HRAttendance).filter(
             HRAttendance.employee_id == payload.employee_id,
             HRAttendance.attendance_date == payload.attendance_date,
         ).first()
         if existing:
-            db.delete(existing)
-            db.commit()
+            try:
+                hr_leave.reverse_attendance_leave_if_needed(
+                    db, existing, actor=current_user.name, reason="attendance cleared"
+                )
+                db.delete(existing)
+                db.flush()
+                if payload.attendance_date >= hr_leave.LEAVE_START_DATE:
+                    hr_leave.sync_employee_leave_year(
+                        db, payload.employee_id, payload.attendance_date.year, actor=current_user.name
+                    )
+                db.commit()
+            except Exception:
+                db.rollback()
+                raise
         return {"success": True, "employee_id": payload.employee_id,
                 "date": payload.attendance_date.isoformat(), "status": None}
     if payload.status not in VALID_STATUSES:
@@ -1390,24 +1410,53 @@ def mark_attendance(
             400,
             f"Cannot mark attendance for {emp.name} before joining date ({emp.date_of_joining.strftime('%d-%m-%Y')}).",
         )
+    is_leave_status = payload.status in ("PL", "L", "CCL")
+    leave_duration = None
+    if is_leave_status:
+        leave_duration = float(payload.leave_duration) if payload.leave_duration is not None else 1.0
+        if leave_duration not in (0.5, 1.0):
+            raise HTTPException(400, "Leave duration must be 1.0 (Full Day) or 0.5 (Half Day).")
+
     existing = db.query(HRAttendance).filter(
         HRAttendance.employee_id == payload.employee_id,
         HRAttendance.attendance_date == payload.attendance_date,
     ).first()
     old_status = existing.status if existing else "Unmarked"
-    if existing:
-        existing.status = payload.status
-        existing.updated_by = current_user.name
-    else:
-        db.add(HRAttendance(
-            employee_id=payload.employee_id,
-            attendance_date=payload.attendance_date,
-            status=payload.status,
-            month=payload.attendance_date.month,
-            year=payload.attendance_date.year,
-            created_by=current_user.name,
-        ))
-    db.commit()
+    try:
+        if existing:
+            hr_leave.reverse_attendance_leave_if_needed(
+                db, existing, actor=current_user.name, reason="attendance edited"
+            )
+            existing.status = payload.status
+            existing.leave_duration = leave_duration
+            existing.updated_by = current_user.name
+            att_rec = existing
+        else:
+            att_rec = HRAttendance(
+                employee_id=payload.employee_id,
+                attendance_date=payload.attendance_date,
+                status=payload.status,
+                leave_duration=leave_duration,
+                month=payload.attendance_date.month,
+                year=payload.attendance_date.year,
+                created_by=current_user.name,
+            )
+            db.add(att_rec)
+        db.flush()
+
+        if payload.attendance_date >= hr_leave.LEAVE_START_DATE:
+            if is_leave_status:
+                hr_leave.apply_attendance_leave_deduction(
+                    db, att_rec, float(leave_duration or 1.0), actor=current_user.name
+                )
+            else:
+                hr_leave.sync_employee_leave_year(
+                    db, payload.employee_id, payload.attendance_date.year, actor=current_user.name
+                )
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     # ── Activity log ──────────────────────────────────────────────────────
     try:
@@ -1420,6 +1469,7 @@ def mark_attendance(
             "HP": "Half Day (No Deduction)",
             "PL": "Paid Leave",
             "CL": "Compensatory Leave",
+            "CCL": "Casual Leave",
             "L": "Paid Leave",
             "UL": "Unpaid Leave",
             "TR": "Travel/Tour",
@@ -1472,24 +1522,49 @@ def bulk_mark_attendance(
             raise HTTPException(400, f"Invalid status '{rec.status}'")
         valid_records.append(rec)
 
-    for rec in valid_records:
-        existing = db.query(HRAttendance).filter(
-            HRAttendance.employee_id == rec.employee_id,
-            HRAttendance.attendance_date == rec.attendance_date,
-        ).first()
-        if existing:
-            existing.status = rec.status
-            existing.updated_by = current_user.name
-        else:
-            db.add(HRAttendance(
-                employee_id=rec.employee_id,
-                attendance_date=rec.attendance_date,
-                status=rec.status,
-                month=rec.attendance_date.month,
-                year=rec.attendance_date.year,
-                created_by=current_user.name,
-            ))
-    db.commit()
+    affected_emp_years: set[tuple[int, int]] = set()
+    try:
+        for rec in valid_records:
+            is_leave_status = rec.status in ("PL", "L", "CCL")
+            dur = (float(rec.leave_duration) if rec.leave_duration in (0.5, 1.0) else 1.0) if is_leave_status else None
+            existing = db.query(HRAttendance).filter(
+                HRAttendance.employee_id == rec.employee_id,
+                HRAttendance.attendance_date == rec.attendance_date,
+            ).first()
+            if existing:
+                hr_leave.reverse_attendance_leave_if_needed(
+                    db, existing, actor=current_user.name, reason="bulk attendance edited"
+                )
+                existing.status = rec.status
+                existing.leave_duration = dur
+                existing.updated_by = current_user.name
+                att_rec = existing
+            else:
+                att_rec = HRAttendance(
+                    employee_id=rec.employee_id,
+                    attendance_date=rec.attendance_date,
+                    status=rec.status,
+                    leave_duration=dur,
+                    month=rec.attendance_date.month,
+                    year=rec.attendance_date.year,
+                    created_by=current_user.name,
+                )
+                db.add(att_rec)
+            db.flush()
+            if rec.attendance_date >= hr_leave.LEAVE_START_DATE:
+                if is_leave_status:
+                    hr_leave.apply_attendance_leave_deduction(
+                        db, att_rec, float(dur or 1.0), actor=current_user.name
+                    )
+                else:
+                    affected_emp_years.add((rec.employee_id, rec.attendance_date.year))
+
+        for eid, yr in affected_emp_years:
+            hr_leave.sync_employee_leave_year(db, eid, yr, actor=current_user.name)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
     # ── Activity log ──────────────────────────────────────────────────────
     try:
@@ -2303,11 +2378,12 @@ def _summarize_attendance_records(att_records, half_day_factor: float = 0.5) -> 
     half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
     paid_leave = sum(1 for a in att_records if a.status in ("L", "PL"))
     comp_leave = sum(1 for a in att_records if a.status == "CL")
+    casual_leave = sum(1 for a in att_records if a.status == "CCL")
     unpaid_leave = sum(1 for a in att_records if a.status == "UL")
     wo = sum(1 for a in att_records if a.status == "WO")
     hol = sum(1 for a in att_records if a.status == "HOL")
     total_paid_days = _normalize_day_count(
-        present + travel + paid_leave + comp_leave + wo + hol + half_paid + half * half_day_factor
+        present + travel + paid_leave + comp_leave + casual_leave + wo + hol + half_paid + half * half_day_factor
     )
     return {
         "present": present,
@@ -2317,6 +2393,7 @@ def _summarize_attendance_records(att_records, half_day_factor: float = 0.5) -> 
         "half_paid": half_paid,
         "paid_leave": paid_leave,
         "cl": comp_leave,
+        "ccl": casual_leave,
         "unpaid_leave": unpaid_leave,
         "wo": wo,
         "hol": hol,
@@ -2398,12 +2475,13 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
     half_paid = att_summary["half_paid"]
     paid_leave = att_summary["paid_leave"]
     comp_leave = att_summary["cl"]
+    casual_leave = att_summary["ccl"]
     unpaid_leave = att_summary["unpaid_leave"]
     wo = att_summary["wo"]
     hd = att_summary["hol"]
 
     # IMPORTANT:
-    # 1) Weekly Off (WO), Holiday (HOL), Paid Leave (PL/L), Compensatory Leave (CL), Travel (TR), and Half Day (HD/HP) are 100% PAID (no salary cut).
+    # 1) Weekly Off (WO), Holiday (HOL), Paid Leave (PL/L), Compensatory Leave (CL), Casual Leave (CCL), Travel (TR), and Half Day (HD/HP) are 100% PAID (no salary cut).
     # 2) Travel (TR) counts as Present on official tour/duty.
     # 3) Half Day (H) is paid half_day_factor (0.5), remainder (0.5) is deducted.
     # 4) Half Day (HD/HP) is 100% paid (no deduction).
@@ -2412,7 +2490,7 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
     total_present_days = total_paid_days
 
     # Detect unmarked/missing days in the month (e.g. joined mid-month or unrecorded dates)
-    total_marked = present + travel + absent + half + half_paid + paid_leave + comp_leave + unpaid_leave + wo + hd
+    total_marked = present + travel + absent + half + half_paid + paid_leave + comp_leave + casual_leave + unpaid_leave + wo + hd
     unmarked_days = max(0, days_in_month - total_marked)
 
     present_salary = float(emp.present_salary or 0)
@@ -3543,4 +3621,372 @@ def salary_slip(sal_id: int, db: Session = Depends(get_db), current_user: User =
             "transaction_ref": s.transaction_ref,
             "remarks": s.remarks,
         }
+    }
+
+
+# ─────────────────────────────────────────────
+# Employee Leave Management (PL & CCL) - Effective 1 Jan 2027
+# ─────────────────────────────────────────────
+
+class LeaveAdjustmentPayload(BaseModel):
+    employee_id: int
+    leave_type: str  # "PL" or "CCL"
+    calendar_year: int = 2027
+    adjustment_days: float
+    adjustment_date: Optional[date] = None
+    reason: str
+    transaction_type: str = "Adjustment"  # "Adjustment" or "Encashment"
+
+
+def _filtered_leave_employees(
+    db: Session,
+    search: Optional[str] = None,
+    employee_code: Optional[str] = None,
+    group_name: Optional[str] = None,
+    location: Optional[str] = None,
+):
+    q = db.query(HREmployee).filter(HREmployee.is_active == True)
+    if search:
+        term = f"%{search.strip()}%"
+        q = q.filter(HREmployee.name.ilike(term) | HREmployee.employee_code.ilike(term))
+    if employee_code:
+        q = q.filter(HREmployee.employee_code.ilike(f"%{employee_code.strip()}%"))
+    if group_name:
+        q = q.filter(func.lower(func.trim(HREmployee.group_name)) == group_name.strip().lower())
+    if location:
+        q = q.filter(HREmployee.location.ilike(f"%{location.strip()}%"))
+    return q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+
+
+def _build_leave_balance_rows(
+    db: Session,
+    year: int,
+    employees: list[HREmployee],
+) -> list[dict]:
+    rows = []
+    for idx, emp in enumerate(employees, start=1):
+        accounts = hr_leave.sync_employee_leave_year(db, emp.id, year)
+        pl = accounts["PL"]
+        ccl = accounts["CCL"]
+        elig = float(ccl.eligible_days or 0.0)
+        ccl_earned = float(ccl.total_earned or 0.0)
+        if year < hr_leave.LEAVE_START_YEAR:
+            next_due = 0.0
+        elif ccl_earned >= hr_leave.CCL_MAX_ANNUAL_EARNING:
+            next_due = 0.0
+        else:
+            rem = hr_leave.CCL_DAYS_PER_CREDIT - (elig % hr_leave.CCL_DAYS_PER_CREDIT)
+            next_due = hr_leave.round_leave(rem if rem > 0 else hr_leave.CCL_DAYS_PER_CREDIT)
+
+        rows.append({
+            "s_no": idx,
+            "employee_id": emp.id,
+            "employee_name": emp.name,
+            "employee_code": emp.employee_code,
+            "group_name": emp.group_name or "",
+            "location": emp.location or "",
+            "year": year,
+            "pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
+            "pl_earned": hr_leave.round_leave(pl.total_earned),
+            "pl_used": hr_leave.round_leave(pl.total_used),
+            "pl_adjustments": hr_leave.round_leave(pl.adjustments),
+            "pl_remaining": hr_leave.round_leave(pl.closing_balance),
+            "ccl_earned": hr_leave.round_leave(ccl.total_earned),
+            "ccl_used": hr_leave.round_leave(ccl.total_used),
+            "ccl_adjustments": hr_leave.round_leave(ccl.adjustments),
+            "ccl_expired": hr_leave.round_leave(ccl.expired),
+            "ccl_remaining": hr_leave.round_leave(ccl.closing_balance),
+            "ccl_eligible_days": hr_leave.round_leave(elig),
+            "ccl_next_credit_days": next_due,
+        })
+    db.commit()
+    return rows
+
+
+@router.get("/leave/popup-info")
+def get_leave_popup_info(
+    employee_id: int = Query(...),
+    year: int = Query(...),
+    month: int = Query(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    info = hr_leave.get_employee_leave_popup_info(db, employee_id, year, month)
+    db.commit()
+    return info
+
+
+@router.get("/leave/balances")
+def get_leave_balances(
+    year: int = Query(default=max(2027, date.today().year)),
+    search: Optional[str] = Query(None),
+    employee_code: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
+    location: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location)
+    rows = _build_leave_balance_rows(db, year, employees)
+    return {"year": year, "employees": rows}
+
+
+@router.get("/leave/balances/export")
+def export_leave_balances(
+    year: int = Query(default=max(2027, date.today().year)),
+    search: Optional[str] = Query(None),
+    employee_code: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
+    location: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    import openpyxl
+
+    employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location)
+    rows = _build_leave_balance_rows(db, year, employees)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = f"Leave Balance {year}"
+
+    headers = [
+        "S.No.",
+        "Employee Name",
+        "Employee Code",
+        "Group Name",
+        "Location",
+        "Paid Leave Opening Balance",
+        "Paid Leave Earned",
+        "Paid Leave Used",
+        "Paid Leave Remaining",
+        "Casual Leave Earned",
+        "Casual Leave Used",
+        "Casual Leave Remaining",
+    ]
+    ws.append(headers)
+    style_header_row(ws, row_idx=1)
+
+    for r in rows:
+        ws.append([
+            r["s_no"],
+            r["employee_name"],
+            r["employee_code"],
+            r["group_name"],
+            r["location"],
+            r["pl_opening_balance"],
+            r["pl_earned"],
+            r["pl_used"],
+            r["pl_remaining"],
+            r["ccl_earned"],
+            r["ccl_used"],
+            r["ccl_remaining"],
+        ])
+
+    for col in ws.columns:
+        max_len = max(len(str(cell.value or "")) for cell in col)
+        ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 4, 12), 32)
+
+    return make_excel_response(wb, f"Leave_Balance_{year}.xlsx")
+
+
+@router.get("/leave/employee/{employee_id}")
+def get_employee_leave_details(
+    employee_id: int,
+    year: int = Query(default=max(2027, date.today().year)),
+    leave_type: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    emp = db.get(HREmployee, employee_id)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+
+    accounts = hr_leave.sync_employee_leave_year(db, employee_id, year)
+    pl = accounts["PL"]
+    ccl = accounts["CCL"]
+
+    # Monthly earned PL breakdown for the requested year
+    monthly_txs = (
+        db.query(HRLeaveTransaction)
+        .filter(
+            HRLeaveTransaction.employee_id == employee_id,
+            HRLeaveTransaction.leave_type == "PL",
+            HRLeaveTransaction.calendar_year == year,
+            HRLeaveTransaction.transaction_type == "Credit",
+        )
+        .order_by(HRLeaveTransaction.transaction_date.asc())
+        .all()
+    )
+    monthly_earned = [
+        {
+            "month": tx.transaction_date.month,
+            "month_name": tx.transaction_date.strftime("%B"),
+            "earned_days": hr_leave.round_leave(tx.credit_days),
+            "date": tx.transaction_date.isoformat(),
+            "remarks": tx.remarks,
+        }
+        for tx in monthly_txs
+    ]
+
+    elig = float(ccl.eligible_days or 0.0)
+    ccl_earned = float(ccl.total_earned or 0.0)
+    if year < hr_leave.LEAVE_START_YEAR or ccl_earned >= hr_leave.CCL_MAX_ANNUAL_EARNING:
+        next_due = 0.0
+    else:
+        rem = hr_leave.CCL_DAYS_PER_CREDIT - (elig % hr_leave.CCL_DAYS_PER_CREDIT)
+        next_due = hr_leave.round_leave(rem if rem > 0 else hr_leave.CCL_DAYS_PER_CREDIT)
+
+    tx_q = db.query(HRLeaveTransaction).filter(
+        HRLeaveTransaction.employee_id == employee_id,
+        HRLeaveTransaction.calendar_year == year,
+    )
+    if leave_type in ("PL", "CCL"):
+        tx_q = tx_q.filter(HRLeaveTransaction.leave_type == leave_type)
+    txs = tx_q.order_by(HRLeaveTransaction.transaction_date.desc(), HRLeaveTransaction.id.desc()).all()
+
+    db.commit()
+    return {
+        "employee": {
+            "id": emp.id,
+            "name": emp.name,
+            "employee_code": emp.employee_code,
+            "group_name": emp.group_name,
+            "location": emp.location,
+            "date_of_joining": emp.date_of_joining.isoformat() if emp.date_of_joining else None,
+        },
+        "year": year,
+        "paid_leave_summary": {
+            "opening_balance": hr_leave.round_leave(pl.opening_balance),
+            "monthly_earned": monthly_earned,
+            "total_earned": hr_leave.round_leave(pl.total_earned),
+            "total_used": hr_leave.round_leave(pl.total_used),
+            "adjustments": hr_leave.round_leave(pl.adjustments),
+            "encashed": hr_leave.round_leave(pl.encashed),
+            "remaining_balance": hr_leave.round_leave(pl.closing_balance),
+            "previous_year_carry_forward": hr_leave.round_leave(pl.opening_balance),
+        },
+        "casual_leave_summary": {
+            "year": year,
+            "eligible_days_completed": hr_leave.round_leave(elig),
+            "total_earned": hr_leave.round_leave(ccl.total_earned),
+            "total_used": hr_leave.round_leave(ccl.total_used),
+            "adjustments": hr_leave.round_leave(ccl.adjustments),
+            "expired": hr_leave.round_leave(ccl.expired),
+            "remaining_balance": hr_leave.round_leave(ccl.closing_balance),
+            "next_credit_due": next_due,
+            "annual_cap": hr_leave.CCL_MAX_ANNUAL_EARNING,
+        },
+        "transactions": [
+            {
+                "id": tx.id,
+                "date": tx.transaction_date.isoformat(),
+                "leave_type": tx.leave_type,
+                "transaction_type": tx.transaction_type,
+                "earned_days": hr_leave.round_leave(tx.credit_days),
+                "used_days": hr_leave.round_leave(tx.deduction_days),
+                "balance_after": hr_leave.round_leave(tx.balance_after),
+                "remarks": tx.remarks or "",
+                "updated_by": tx.created_by or "System",
+                "created_at": tx.created_at.isoformat() if tx.created_at else None,
+            }
+            for tx in txs
+        ],
+    }
+
+
+@router.post("/leave/adjust")
+def adjust_employee_leave(
+    payload: LeaveAdjustmentPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    if payload.leave_type not in ("PL", "CCL"):
+        raise HTTPException(400, "leave_type must be 'PL' or 'CCL'.")
+    if payload.calendar_year < hr_leave.LEAVE_START_YEAR:
+        raise HTTPException(400, "Leave Management starts from 1 January 2027. Cannot adjust earlier years.")
+    if payload.adjustment_days == 0:
+        raise HTTPException(400, "adjustment_days cannot be zero.")
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(400, "Reason is required for manual leave adjustment.")
+    if payload.transaction_type not in ("Adjustment", "Encashment"):
+        raise HTTPException(400, "transaction_type must be 'Adjustment' or 'Encashment'.")
+
+    emp = db.get(HREmployee, payload.employee_id)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+
+    adj_date = payload.adjustment_date or date(payload.calendar_year, 1, 1)
+    if adj_date.year != payload.calendar_year:
+        adj_date = date(payload.calendar_year, adj_date.month, adj_date.day)
+
+    try:
+        accounts = hr_leave.sync_employee_leave_year(db, payload.employee_id, payload.calendar_year, actor=current_user.name)
+        acc = accounts[payload.leave_type]
+
+        if payload.transaction_type == "Encashment":
+            if payload.leave_type != "PL":
+                raise HTTPException(400, "Only Paid Leave (PL) supports encashment.")
+            ded = abs(float(payload.adjustment_days))
+            if acc.closing_balance < ded:
+                raise HTTPException(400, f"Insufficient PL balance ({acc.closing_balance:g}) for encashment.")
+            credit_days, deduction_days = 0.0, ded
+        else:
+            if payload.adjustment_days > 0:
+                if payload.leave_type == "CCL":
+                    projected_cl = hr_leave.round_leave(acc.total_earned + max(0.0, acc.adjustments) + payload.adjustment_days)
+                    if projected_cl > hr_leave.CCL_MAX_ANNUAL_EARNING:
+                        raise HTTPException(
+                            400,
+                            f"Cannot exceed annual Casual Leave limit of {int(hr_leave.CCL_MAX_ANNUAL_EARNING)} days per year.",
+                        )
+                credit_days, deduction_days = float(payload.adjustment_days), 0.0
+            else:
+                ded = abs(float(payload.adjustment_days))
+                if acc.closing_balance < ded:
+                    raise HTTPException(400, f"Adjustment would make {payload.leave_type} balance negative.")
+                credit_days, deduction_days = 0.0, ded
+
+        db.add(HRLeaveTransaction(
+            employee_id=payload.employee_id,
+            leave_type=payload.leave_type,
+            calendar_year=payload.calendar_year,
+            transaction_type=payload.transaction_type,
+            transaction_date=adj_date,
+            credit_days=hr_leave.round_leave(credit_days),
+            deduction_days=hr_leave.round_leave(deduction_days),
+            balance_after=0.0,
+            remarks=f"{payload.transaction_type}: {reason}",
+            created_by=current_user.name,
+        ))
+        db.flush()
+        updated = hr_leave.recompute_account_from_ledger(db, payload.employee_id, payload.leave_type, payload.calendar_year)
+        if updated.closing_balance < 0:
+            raise HTTPException(400, "Leave balance cannot become negative.")
+
+        db.add(SystemLog(
+            action=f"Leave {payload.transaction_type}",
+            entity_type="HRLeave",
+            entity_name=emp.name,
+            details=f"{payload.transaction_type} of {payload.adjustment_days:+g} {payload.leave_type} day(s) for {emp.name} ({payload.calendar_year}) by {current_user.name}. Reason: {reason}",
+            changed_fields=f"{payload.leave_type} ({payload.calendar_year}): {payload.adjustment_days:+g}d -> Bal {updated.closing_balance:g}",
+            user=current_user.name,
+            workspace="HR",
+        ))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "success": True,
+        "employee_id": payload.employee_id,
+        "leave_type": payload.leave_type,
+        "calendar_year": payload.calendar_year,
+        "new_balance": hr_leave.round_leave(updated.closing_balance),
     }

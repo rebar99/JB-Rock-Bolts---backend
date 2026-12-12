@@ -1554,6 +1554,7 @@ class HRAttendance(Base):
     is_locked = Column(Boolean, default=False)
     ot_hours = Column(Float, nullable=True, default=None)   # Overtime hours for this date
     ot_remarks = Column(Text, nullable=True, default=None)  # Remarks for OT entry
+    leave_duration = Column(Float, nullable=True, default=None)  # 1.0 (Full Day) or 0.5 (Half Day) for PL/CCL
     created_by = Column(String(100))
     updated_by = Column(String(100))
     created_at = Column(DateTime, server_default=func.now())
@@ -1703,4 +1704,119 @@ class DataVerificationRecord(Base):
     notes = Column(Text, nullable=True)
 
     verified_by = relationship("User", foreign_keys=[verified_by_user_id])
+
+
+# ---------------------------------------------------------------------------
+# Employee Leave Management System (PL & CCL) - Effective 1 Jan 2027
+# ---------------------------------------------------------------------------
+
+class HREmployeeLeaveAccount(Base):
+    """Year-wise leave account summary per employee & leave type ('PL' or 'CCL')."""
+    __tablename__ = "hr_employee_leave_accounts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("hr_employees.id", ondelete="CASCADE"), nullable=False, index=True)
+    leave_type = Column(String(10), nullable=False)  # 'PL' or 'CCL'
+    calendar_year = Column(Integer, nullable=False, index=True)
+    opening_balance = Column(Float, nullable=False, default=0.0)
+    total_earned = Column(Float, nullable=False, default=0.0)
+    total_used = Column(Float, nullable=False, default=0.0)
+    adjustments = Column(Float, nullable=False, default=0.0)
+    expired = Column(Float, nullable=False, default=0.0)
+    encashed = Column(Float, nullable=False, default=0.0)
+    closing_balance = Column(Float, nullable=False, default=0.0)
+    eligible_days = Column(Float, nullable=False, default=0.0)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("employee_id", "leave_type", "calendar_year", name="uq_hr_leave_account"),
+    )
+
+    employee = relationship("HREmployee")
+
+
+class HRLeaveTransaction(Base):
+    """Permanent immutable leave ledger for Paid Leave (PL) and Casual Leave (CCL)."""
+    __tablename__ = "hr_leave_transactions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("hr_employees.id", ondelete="CASCADE"), nullable=False, index=True)
+    leave_type = Column(String(10), nullable=False, index=True)  # 'PL' or 'CCL'
+    calendar_year = Column(Integer, nullable=False, index=True)
+    # Credit | Used | Adjustment | Expiry | Carry Forward | Reversal | Encashment
+    transaction_type = Column(String(30), nullable=False)
+    attendance_record_id = Column(Integer, nullable=True, index=True)
+    transaction_date = Column(Date, nullable=False, index=True)
+    credit_days = Column(Float, nullable=False, default=0.0)
+    deduction_days = Column(Float, nullable=False, default=0.0)
+    balance_after = Column(Float, nullable=False, default=0.0)
+    remarks = Column(Text, nullable=True)
+    idempotency_key = Column(String(120), unique=True, nullable=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    employee = relationship("HREmployee")
+
+
+class StoreReportSignatory(Base):
+    """Super Admin configured signatories for Store Group Wise Stock Report."""
+    __tablename__ = "store_report_signatories"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=True, unique=True, index=True)
+    employee_name = Column(String(200), nullable=False, default="")
+    designation = Column(String(200), nullable=False)
+    signature_url = Column(String(500), nullable=True)
+    sequence = Column(Integer, nullable=False, default=1)
+    is_active = Column(Boolean, nullable=False, default=True)
+    verify_start_day = Column(Integer, nullable=True)
+    verify_end_day = Column(Integer, nullable=True)
+    created_by_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class StoreReportMonthlyVerification(Base):
+    """Independent user-wise monthly verification log for Store Group Wise Stock Report."""
+    __tablename__ = "store_report_monthly_verifications"
+    __table_args__ = (
+        UniqueConstraint("month_key", "user_id", name="uq_store_report_verify_month_user"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    month_key = Column(String(7), nullable=False, index=True)  # e.g. "2026-12"
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    user_name = Column(String(200), nullable=False)
+    designation = Column(String(200), nullable=True)
+    verified_at = Column(DateTime, nullable=False, server_default=func.now())
+
+
+class StoreReportVerificationDateConfig(Base):
+    """Monthly verification date window (default: 1st to 6th of every month)."""
+    __tablename__ = "store_report_verification_date_config"
+
+    id = Column(Integer, primary_key=True, index=True)
+    start_day = Column(Integer, nullable=False, default=1)
+    end_day = Column(Integer, nullable=False, default=6)
+    updated_by_id = Column(Integer, nullable=True)
+    updated_by_name = Column(String(200), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class StoreReportVerificationDateAudit(Base):
+    """Audit trail of Super Admin changes to monthly verification dates."""
+    __tablename__ = "store_report_verification_date_audit"
+
+    id = Column(Integer, primary_key=True, index=True)
+    admin_user_id = Column(Integer, nullable=False)
+    admin_user_name = Column(String(200), nullable=False)
+    target_signatory_id = Column(Integer, nullable=True)
+    target_label = Column(String(200), nullable=True)
+    old_start_day = Column(Integer, nullable=False)
+    old_end_day = Column(Integer, nullable=False)
+    new_start_day = Column(Integer, nullable=False)
+    new_end_day = Column(Integer, nullable=False)
+    changed_at = Column(DateTime, nullable=False, server_default=func.now())
+
 
