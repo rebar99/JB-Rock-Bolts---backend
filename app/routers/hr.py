@@ -3767,7 +3767,7 @@ def export_leave_balances(
         "Casual Leave Remaining",
     ]
     ws.append(headers)
-    style_header_row(ws, row_idx=1)
+    style_header_row(ws, len(headers))
 
     for r in rows:
         ws.append([
