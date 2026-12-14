@@ -307,7 +307,7 @@ def hr_dashboard(
     active_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.is_active == True).scalar() or 0
 
     PRESENT_STATUSES = ["P", "TR", "WO", "HOL", "CL"]
-    LEAVE_STATUSES = ["A", "H", "HD", "HP", "L", "PL", "UL"]
+    LEAVE_STATUSES = ["A", "H", "HD", "HP", "L", "PL", "CCL", "UL"]
 
     # Today's live attendance
     present_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
@@ -1321,11 +1321,17 @@ def get_monthly_attendance(
                 continue
 
         counts = {"P": 0, "A": 0, "H": 0, "HD": 0, "HOL": 0, "HP": 0, "PL": 0, "CL": 0, "CCL": 0, "UL": 0, "TR": 0, "WO": 0, "L": 0}
-        for s in emp_att.values():
-            if s in counts:
+        for rec in att_records:
+            if rec.employee_id != emp.id:
+                continue
+            s = rec.status
+            if s in ("PL", "L", "CCL"):
+                dur = float(rec.leave_duration) if getattr(rec, "leave_duration", None) is not None else 1.0
+                counts[s] = round(counts[s] + dur, 2)
+            elif s in counts:
                 counts[s] += 1
         # Merge legacy "L" into "PL" for clean unified display
-        counts["PL"] += counts.get("L", 0)
+        counts["PL"] = round(counts["PL"] + counts.get("L", 0), 2)
         counts["L"] = 0
         # Merge legacy "HP" into "HD" (Half Day No Deduction)
         counts["HD"] += counts.get("HP", 0)
@@ -2376,9 +2382,9 @@ def _summarize_attendance_records(att_records, half_day_factor: float = 0.5) -> 
     absent = sum(1 for a in att_records if a.status == "A")
     half = sum(1 for a in att_records if a.status == "H")
     half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
-    paid_leave = sum(1 for a in att_records if a.status in ("L", "PL"))
+    paid_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status in ("L", "PL")), 2)
     comp_leave = sum(1 for a in att_records if a.status == "CL")
-    casual_leave = sum(1 for a in att_records if a.status == "CCL")
+    casual_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status == "CCL"), 2)
     unpaid_leave = sum(1 for a in att_records if a.status == "UL")
     wo = sum(1 for a in att_records if a.status == "WO")
     hol = sum(1 for a in att_records if a.status == "HOL")
@@ -2803,8 +2809,9 @@ def preview_salary(
     absent = sum(1 for a in att_records if a.status == "A")
     half = sum(1 for a in att_records if a.status == "H")
     half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
-    paid_leave = sum(1 for a in att_records if a.status in ("L", "PL"))
+    paid_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status in ("L", "PL")), 2)
     comp_leave = sum(1 for a in att_records if a.status == "CL")
+    casual_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status == "CCL"), 2)
     unpaid_leave = sum(1 for a in att_records if a.status == "UL")
     wo = sum(1 for a in att_records if a.status == "WO")
     hd = sum(1 for a in att_records if a.status in ("HOL",))
@@ -2909,6 +2916,7 @@ def preview_salary(
             "half_day_paid": half_paid,
             "paid_leave": paid_leave,
             "compensatory_leave": comp_leave,
+            "casual_leave": casual_leave,
             "unpaid_leave": unpaid_leave,
             "weekly_off": wo,
             "holiday": hd,
@@ -3631,11 +3639,20 @@ def salary_slip(sal_id: int, db: Session = Depends(get_db), current_user: User =
 class LeaveAdjustmentPayload(BaseModel):
     employee_id: int
     leave_type: str  # "PL" or "CCL"
-    calendar_year: int = 2027
+    calendar_year: int = 2026
     adjustment_days: float
     adjustment_date: Optional[date] = None
     reason: str
     transaction_type: str = "Adjustment"  # "Adjustment" or "Encashment"
+
+
+class LeaveManualEditPayload(BaseModel):
+    employee_id: int
+    calendar_year: int = 2026
+    pl_opening_balance: Optional[float] = None
+    pl_adjustment_days: float = 0.0
+    ccl_adjustment_days: float = 0.0
+    reason: Optional[str] = None
 
 
 def _filtered_leave_employees(
@@ -3718,7 +3735,7 @@ def get_leave_popup_info(
 
 @router.get("/leave/balances")
 def get_leave_balances(
-    year: int = Query(default=max(2027, date.today().year)),
+    year: int = Query(default=max(2026, date.today().year)),
     search: Optional[str] = Query(None),
     employee_code: Optional[str] = Query(None),
     group_name: Optional[str] = Query(None),
@@ -3734,7 +3751,7 @@ def get_leave_balances(
 
 @router.get("/leave/balances/export")
 def export_leave_balances(
-    year: int = Query(default=max(2027, date.today().year)),
+    year: int = Query(default=max(2026, date.today().year)),
     search: Optional[str] = Query(None),
     employee_code: Optional[str] = Query(None),
     group_name: Optional[str] = Query(None),
@@ -3759,10 +3776,10 @@ def export_leave_balances(
         "Group Name",
         "Location",
         "Paid Leave Opening Balance",
-        "Paid Leave Earned",
+        "Paid Leave Current Year",
         "Paid Leave Used",
         "Paid Leave Remaining",
-        "Casual Leave Earned",
+        "Casual Leave Current Year",
         "Casual Leave Used",
         "Casual Leave Remaining",
     ]
@@ -3777,10 +3794,10 @@ def export_leave_balances(
             r["group_name"],
             r["location"],
             r["pl_opening_balance"],
-            r["pl_earned"],
+            hr_leave.round_leave(r["pl_earned"] + r["pl_adjustments"]),
             r["pl_used"],
             r["pl_remaining"],
-            r["ccl_earned"],
+            hr_leave.round_leave(r["ccl_earned"] + r["ccl_adjustments"]),
             r["ccl_used"],
             r["ccl_remaining"],
         ])
@@ -3795,7 +3812,7 @@ def export_leave_balances(
 @router.get("/leave/employee/{employee_id}")
 def get_employee_leave_details(
     employee_id: int,
-    year: int = Query(default=max(2027, date.today().year)),
+    year: int = Query(default=max(2026, date.today().year)),
     leave_type: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -3908,7 +3925,7 @@ def adjust_employee_leave(
     if payload.leave_type not in ("PL", "CCL"):
         raise HTTPException(400, "leave_type must be 'PL' or 'CCL'.")
     if payload.calendar_year < hr_leave.LEAVE_START_YEAR:
-        raise HTTPException(400, "Leave Management starts from 1 January 2027. Cannot adjust earlier years.")
+        raise HTTPException(400, "Leave Management starts from 1 January 2026. Cannot adjust earlier years.")
     if payload.adjustment_days == 0:
         raise HTTPException(400, "adjustment_days cannot be zero.")
     reason = (payload.reason or "").strip()
@@ -3989,4 +4006,190 @@ def adjust_employee_leave(
         "leave_type": payload.leave_type,
         "calendar_year": payload.calendar_year,
         "new_balance": hr_leave.round_leave(updated.closing_balance),
+    }
+
+
+@router.post("/leave/manual-edit")
+def manual_edit_employee_leave(
+    payload: LeaveManualEditPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Manually edit PL Opening (previous year carry-forward) and/or PL/CCL balance adjustments."""
+    _require_hr_admin(current_user, db)
+    if payload.calendar_year < hr_leave.LEAVE_START_YEAR:
+        raise HTTPException(400, "Leave Management starts from 1 January 2026. Cannot edit earlier years.")
+    if payload.pl_opening_balance is not None and payload.pl_opening_balance < 0:
+        raise HTTPException(400, "PL Opening balance cannot be negative.")
+
+    emp = db.get(HREmployee, payload.employee_id)
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+
+    reason = (payload.reason or "").strip() or "Manual leave balance edit"
+    today = date.today()
+    adj_date = today if today.year == payload.calendar_year else date(payload.calendar_year, 1, 1)
+
+    try:
+        accounts = hr_leave.sync_employee_leave_year(
+            db, payload.employee_id, payload.calendar_year, actor=current_user.name
+        )
+        pl_acc = accounts["PL"]
+        ccl_acc = accounts["CCL"]
+        changes: list[str] = []
+
+        # 1. Update PL Opening Balance (Previous year carry-forward)
+        if payload.pl_opening_balance is not None:
+            target_opening = hr_leave.round_leave(payload.pl_opening_balance)
+            current_opening = hr_leave.round_leave(pl_acc.opening_balance)
+            if target_opening != current_opening:
+                manual_key = f"MANUAL_PL_OPENING:{payload.employee_id}:{payload.calendar_year}"
+                cf_txs = (
+                    db.query(HRLeaveTransaction)
+                    .filter(
+                        HRLeaveTransaction.employee_id == payload.employee_id,
+                        HRLeaveTransaction.leave_type == "PL",
+                        HRLeaveTransaction.calendar_year == payload.calendar_year,
+                        HRLeaveTransaction.transaction_type == "Carry Forward",
+                    )
+                    .all()
+                )
+                auto_cf = 0.0
+                manual_tx = None
+                for tx in cf_txs:
+                    if tx.idempotency_key == manual_key:
+                        manual_tx = tx
+                    else:
+                        auto_cf = hr_leave.round_leave(auto_cf + float(tx.credit_days or 0.0) - float(tx.deduction_days or 0.0))
+
+                needed_manual = hr_leave.round_leave(target_opening - auto_cf)
+                if needed_manual == 0:
+                    if manual_tx:
+                        db.delete(manual_tx)
+                        db.flush()
+                else:
+                    c_days = needed_manual if needed_manual > 0 else 0.0
+                    d_days = abs(needed_manual) if needed_manual < 0 else 0.0
+                    remark_txt = f"Manual PL Opening Balance ({target_opening:g}d): {reason}"
+                    if manual_tx:
+                        manual_tx.credit_days = c_days
+                        manual_tx.deduction_days = d_days
+                        manual_tx.remarks = remark_txt
+                        manual_tx.created_by = current_user.name
+                        db.flush()
+                    else:
+                        db.add(HRLeaveTransaction(
+                            employee_id=payload.employee_id,
+                            leave_type="PL",
+                            calendar_year=payload.calendar_year,
+                            transaction_type="Carry Forward",
+                            transaction_date=date(payload.calendar_year, 1, 1),
+                            credit_days=c_days,
+                            deduction_days=d_days,
+                            balance_after=0.0,
+                            remarks=remark_txt,
+                            idempotency_key=manual_key,
+                            created_by=current_user.name,
+                        ))
+                        db.flush()
+
+                pl_acc = hr_leave.recompute_account_from_ledger(
+                    db, payload.employee_id, "PL", payload.calendar_year
+                )
+                changes.append(f"PL Opening: {current_opening:g} -> {target_opening:g}")
+
+        # 2. Manual PL Adjustment (+/-)
+        pl_adj = hr_leave.round_leave(payload.pl_adjustment_days or 0.0)
+        if pl_adj != 0:
+            c_days = pl_adj if pl_adj > 0 else 0.0
+            d_days = abs(pl_adj) if pl_adj < 0 else 0.0
+            db.add(HRLeaveTransaction(
+                employee_id=payload.employee_id,
+                leave_type="PL",
+                calendar_year=payload.calendar_year,
+                transaction_type="Adjustment",
+                transaction_date=adj_date,
+                credit_days=c_days,
+                deduction_days=d_days,
+                balance_after=0.0,
+                remarks=f"Manual Edit: {reason}",
+                created_by=current_user.name,
+            ))
+            db.flush()
+            pl_acc = hr_leave.recompute_account_from_ledger(
+                db, payload.employee_id, "PL", payload.calendar_year
+            )
+            changes.append(f"PL Adj: {pl_adj:+g}d")
+
+        if pl_acc.closing_balance < 0:
+            raise HTTPException(400, "Paid Leave (PL) remaining balance cannot become negative.")
+
+        # 3. Manual CL (CCL) Adjustment (+/-)
+        ccl_adj = hr_leave.round_leave(payload.ccl_adjustment_days or 0.0)
+        if ccl_adj != 0:
+            if ccl_adj > 0:
+                projected_cl = hr_leave.round_leave(
+                    ccl_acc.total_earned + max(0.0, ccl_acc.adjustments) + ccl_adj
+                )
+                if projected_cl > hr_leave.CCL_MAX_ANNUAL_EARNING:
+                    raise HTTPException(
+                        400,
+                        f"Cannot exceed annual Casual Leave limit of {int(hr_leave.CCL_MAX_ANNUAL_EARNING)} days per year.",
+                    )
+            c_days = ccl_adj if ccl_adj > 0 else 0.0
+            d_days = abs(ccl_adj) if ccl_adj < 0 else 0.0
+            db.add(HRLeaveTransaction(
+                employee_id=payload.employee_id,
+                leave_type="CCL",
+                calendar_year=payload.calendar_year,
+                transaction_type="Adjustment",
+                transaction_date=adj_date,
+                credit_days=c_days,
+                deduction_days=d_days,
+                balance_after=0.0,
+                remarks=f"Manual Edit: {reason}",
+                created_by=current_user.name,
+            ))
+            db.flush()
+            ccl_acc = hr_leave.recompute_account_from_ledger(
+                db, payload.employee_id, "CCL", payload.calendar_year
+            )
+            if ccl_acc.closing_balance < 0:
+                raise HTTPException(400, "Casual Leave (CL) remaining balance cannot become negative.")
+            changes.append(f"CL Adj: {ccl_adj:+g}d")
+
+        # Re-sync any already-initialized future years so PL carry-forward propagates
+        max_existing_year = (
+            db.query(func.max(HREmployeeLeaveAccount.calendar_year))
+            .filter(HREmployeeLeaveAccount.employee_id == payload.employee_id)
+            .scalar()
+        )
+        if max_existing_year and max_existing_year > payload.calendar_year:
+            hr_leave.sync_employee_leave_year(
+                db, payload.employee_id, max_existing_year, actor=current_user.name
+            )
+
+        if changes:
+            db.add(SystemLog(
+                action="Leave Manual Edit",
+                entity_type="HRLeave",
+                entity_name=emp.name,
+                details=f"Manual leave balance edit for {emp.name} ({payload.calendar_year}) by {current_user.name}: {', '.join(changes)}. Reason: {reason}",
+                changed_fields=f"{payload.calendar_year}: {', '.join(changes)}",
+                user=current_user.name,
+                workspace="HR",
+            ))
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "success": True,
+        "employee_id": payload.employee_id,
+        "calendar_year": payload.calendar_year,
+        "pl_opening_balance": hr_leave.round_leave(pl_acc.opening_balance),
+        "pl_remaining": hr_leave.round_leave(pl_acc.closing_balance),
+        "ccl_remaining": hr_leave.round_leave(ccl_acc.closing_balance),
     }

@@ -23,8 +23,8 @@ from app.models.models import (
     HRLeaveTransaction,
 )
 
-LEAVE_START_DATE = date(2027, 1, 1)
-LEAVE_START_YEAR = 2027
+LEAVE_START_DATE = date(2026, 1, 1)
+LEAVE_START_YEAR = 2026
 
 PL_MONTHLY_CREDIT = 1.5
 PL_ELIGIBLE_DAYS_PER_MONTH = 20.0
