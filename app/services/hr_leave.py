@@ -51,7 +51,7 @@ def eligible_day_weight(status: str) -> float:
 
 
 def normalize_leave_type(status: Optional[str]) -> Optional[str]:
-    if status in ("PL", "L"):
+    if status in ("PL", "L", "HD", "HP"):
         return "PL"
     if status == "CCL":
         return "CCL"
@@ -367,6 +367,63 @@ def sync_employee_leave_year(
 
         ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=total_eligible_yr)
 
+        # ── 3b. Backfill missing Used transactions for existing PL/CCL/HD attendance ──
+        backfilled_pl = False
+        backfilled_ccl = False
+        for row in att_rows:
+            if row.status not in ("PL", "L", "CCL", "HD", "HP"):
+                continue
+            ltype = normalize_leave_type(row.status)
+            if not ltype:
+                continue
+            dur = 0.5 if row.status in ("HD", "HP") else float(row.leave_duration if row.leave_duration is not None else 1.0)
+            if dur <= 0:
+                continue
+            used_cnt = (
+                db.query(HRLeaveTransaction)
+                .filter(
+                    HRLeaveTransaction.employee_id == employee_id,
+                    HRLeaveTransaction.calendar_year == yr,
+                    HRLeaveTransaction.attendance_record_id == row.id,
+                    HRLeaveTransaction.transaction_type == "Used",
+                )
+                .count()
+            )
+            rev_cnt = (
+                db.query(HRLeaveTransaction)
+                .filter(
+                    HRLeaveTransaction.employee_id == employee_id,
+                    HRLeaveTransaction.calendar_year == yr,
+                    HRLeaveTransaction.attendance_record_id == row.id,
+                    HRLeaveTransaction.transaction_type == "Reversal",
+                )
+                .count()
+            )
+            if used_cnt <= rev_cnt:
+                added = _add_tx_if_absent(
+                    db,
+                    employee_id=employee_id,
+                    leave_type=ltype,
+                    calendar_year=yr,
+                    transaction_type="Used",
+                    transaction_date=row.attendance_date,
+                    deduction_days=dur,
+                    attendance_record_id=row.id,
+                    remarks=f"{'Half Day' if dur == 0.5 else 'Full Day'} {ltype} marked for {row.attendance_date.strftime('%d-%b-%Y')}",
+                    idempotency_key=f"ATT_USE:{row.id}:{row.status}:{dur}:{used_cnt}",
+                    created_by=actor,
+                )
+                if added:
+                    if ltype == "PL":
+                        backfilled_pl = True
+                    else:
+                        backfilled_ccl = True
+
+        if backfilled_pl:
+            pl_acc = recompute_account_from_ledger(db, employee_id, "PL", yr, eligible_days=total_eligible_yr)
+        if backfilled_ccl:
+            ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=total_eligible_yr)
+
         # ── 4. Year-End Casual Leave (CCL) Expiry on 31 Dec ─────────────────
         year_completed = (yr < target_year) or (today > date(yr, 12, 31))
         if year_completed:
@@ -408,7 +465,7 @@ def reverse_attendance_leave_if_needed(
     ltype = normalize_leave_type(att_record.status)
     if not ltype:
         return
-    duration = float(att_record.leave_duration or 1.0)
+    duration = 0.5 if att_record.status in ("HD", "HP") else float(att_record.leave_duration or 1.0)
     if duration <= 0:
         return
 
@@ -457,6 +514,29 @@ def apply_attendance_leave_deduction(
             400,
             f"Insufficient {label} balance ({available:g} available). Only Half Day (0.5) is allowed.",
         )
+
+    used_cnt = (
+        db.query(HRLeaveTransaction)
+        .filter(
+            HRLeaveTransaction.employee_id == att_record.employee_id,
+            HRLeaveTransaction.calendar_year == att_record.attendance_date.year,
+            HRLeaveTransaction.attendance_record_id == att_record.id,
+            HRLeaveTransaction.transaction_type == "Used",
+        )
+        .count()
+    )
+    rev_cnt = (
+        db.query(HRLeaveTransaction)
+        .filter(
+            HRLeaveTransaction.employee_id == att_record.employee_id,
+            HRLeaveTransaction.calendar_year == att_record.attendance_date.year,
+            HRLeaveTransaction.attendance_record_id == att_record.id,
+            HRLeaveTransaction.transaction_type == "Reversal",
+        )
+        .count()
+    )
+    if used_cnt > rev_cnt:
+        return
 
     _add_tx_if_absent(
         db,
@@ -508,13 +588,13 @@ def get_employee_leave_popup_info(
             "total_earned": round_leave(pl_acc.total_earned),
             "total_used": round_leave(pl_acc.total_used),
             "adjustments": round_leave(pl_acc.adjustments),
-            "available_balance": round_leave(pl_acc.closing_balance),
+            "available_balance": round_leave(max(0.0, float(pl_acc.closing_balance or 0.0))),
             "current_month_earned": round_leave(current_month_pl),
         },
         "casual_leave": {
             "total_earned": round_leave(ccl_acc.total_earned),
             "total_used": round_leave(ccl_acc.total_used),
-            "remaining_balance": round_leave(ccl_acc.closing_balance),
+            "remaining_balance": round_leave(max(0.0, float(ccl_acc.closing_balance or 0.0))),
             "eligible_days_completed": round_leave(elig_days),
             "next_credit_remaining_days": next_credit_remaining,
             "annual_cap": CCL_MAX_ANNUAL_EARNING,

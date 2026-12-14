@@ -1328,13 +1328,16 @@ def get_monthly_attendance(
             if s in ("PL", "L", "CCL"):
                 dur = float(rec.leave_duration) if getattr(rec, "leave_duration", None) is not None else 1.0
                 counts[s] = round(counts[s] + dur, 2)
+            elif s in ("HD", "HP"):
+                counts["P"] = round(counts["P"] + 0.5, 2)
+                counts["PL"] = round(counts["PL"] + 0.5, 2)
             elif s in counts:
                 counts[s] += 1
         # Merge legacy "L" into "PL" for clean unified display
-        counts["PL"] = round(counts["PL"] + counts.get("L", 0), 2)
+        counts["PL"] = _normalize_day_count(counts["PL"] + counts.get("L", 0))
+        counts["P"] = _normalize_day_count(counts["P"])
         counts["L"] = 0
-        # Merge legacy "HP" into "HD" (Half Day No Deduction)
-        counts["HD"] += counts.get("HP", 0)
+        counts["HD"] = 0
         counts["HP"] = 0
         # Total OT hours for this employee this month
         emp_ot = ot_map.get(emp.id, {})
@@ -2377,19 +2380,22 @@ def _normalize_day_count(val: float):
 
 def _summarize_attendance_records(att_records, half_day_factor: float = 0.5) -> dict:
     """Count attendance statuses and compute total paid days from HRAttendance rows."""
-    present = sum(1 for a in att_records if a.status == "P")
+    half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
+    present = _normalize_day_count(sum(1 for a in att_records if a.status == "P") + half_paid * 0.5)
     travel = sum(1 for a in att_records if a.status == "TR")
     absent = sum(1 for a in att_records if a.status == "A")
     half = sum(1 for a in att_records if a.status == "H")
-    half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
-    paid_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status in ("L", "PL")), 2)
+    paid_leave = _normalize_day_count(
+        sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status in ("L", "PL"))
+        + half_paid * 0.5
+    )
     comp_leave = sum(1 for a in att_records if a.status == "CL")
-    casual_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status == "CCL"), 2)
+    casual_leave = _normalize_day_count(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status == "CCL"))
     unpaid_leave = sum(1 for a in att_records if a.status == "UL")
     wo = sum(1 for a in att_records if a.status == "WO")
     hol = sum(1 for a in att_records if a.status == "HOL")
     total_paid_days = _normalize_day_count(
-        present + travel + paid_leave + comp_leave + casual_leave + wo + hol + half_paid + half * half_day_factor
+        present + travel + paid_leave + comp_leave + casual_leave + wo + hol + half * half_day_factor
     )
     return {
         "present": present,
@@ -2496,7 +2502,7 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
     total_present_days = total_paid_days
 
     # Detect unmarked/missing days in the month (e.g. joined mid-month or unrecorded dates)
-    total_marked = present + travel + absent + half + half_paid + paid_leave + comp_leave + casual_leave + unpaid_leave + wo + hd
+    total_marked = present + travel + absent + half + paid_leave + comp_leave + casual_leave + unpaid_leave + wo + hd
     unmarked_days = max(0, days_in_month - total_marked)
 
     present_salary = float(emp.present_salary or 0)
@@ -2804,12 +2810,15 @@ def preview_salary(
         HRAttendance.year == payload.year,
     ).all()
 
-    present = sum(1 for a in att_records if a.status == "P")
+    half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
+    present = _normalize_day_count(sum(1 for a in att_records if a.status == "P") + half_paid * 0.5)
     travel = sum(1 for a in att_records if a.status == "TR")
     absent = sum(1 for a in att_records if a.status == "A")
     half = sum(1 for a in att_records if a.status == "H")
-    half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
-    paid_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status in ("L", "PL")), 2)
+    paid_leave = _normalize_day_count(
+        sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status in ("L", "PL"))
+        + half_paid * 0.5
+    )
     comp_leave = sum(1 for a in att_records if a.status == "CL")
     casual_leave = round(sum(float(a.leave_duration if getattr(a, "leave_duration", None) is not None else 1.0) for a in att_records if a.status == "CCL"), 2)
     unpaid_leave = sum(1 for a in att_records if a.status == "UL")
@@ -3679,7 +3688,14 @@ def _build_leave_balance_rows(
     db: Session,
     year: int,
     employees: list[HREmployee],
+    mode: str = "year",
+    month: Optional[int] = None,
 ) -> list[dict]:
+    norm_mode = "month" if str(mode).lower() == "month" else "year"
+    eff_month = (month or date.today().month) if norm_mode == "month" else None
+    if norm_mode == "month" and (eff_month < 1 or eff_month > 12):
+        raise HTTPException(400, "Month must be between 1 and 12.")
+
     rows = []
     for idx, emp in enumerate(employees, start=1):
         accounts = hr_leave.sync_employee_leave_year(db, emp.id, year)
@@ -3695,27 +3711,113 @@ def _build_leave_balance_rows(
             rem = hr_leave.CCL_DAYS_PER_CREDIT - (elig % hr_leave.CCL_DAYS_PER_CREDIT)
             next_due = hr_leave.round_leave(rem if rem > 0 else hr_leave.CCL_DAYS_PER_CREDIT)
 
-        rows.append({
-            "s_no": idx,
-            "employee_id": emp.id,
-            "employee_name": emp.name,
-            "employee_code": emp.employee_code,
-            "group_name": emp.group_name or "",
-            "location": emp.location or "",
-            "year": year,
-            "pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
-            "pl_earned": hr_leave.round_leave(pl.total_earned),
-            "pl_used": hr_leave.round_leave(pl.total_used),
-            "pl_adjustments": hr_leave.round_leave(pl.adjustments),
-            "pl_remaining": hr_leave.round_leave(pl.closing_balance),
-            "ccl_earned": hr_leave.round_leave(ccl.total_earned),
-            "ccl_used": hr_leave.round_leave(ccl.total_used),
-            "ccl_adjustments": hr_leave.round_leave(ccl.adjustments),
-            "ccl_expired": hr_leave.round_leave(ccl.expired),
-            "ccl_remaining": hr_leave.round_leave(ccl.closing_balance),
-            "ccl_eligible_days": hr_leave.round_leave(elig),
-            "ccl_next_credit_days": next_due,
-        })
+        if norm_mode == "month" and eff_month is not None:
+            txs = (
+                db.query(HRLeaveTransaction)
+                .filter(
+                    HRLeaveTransaction.employee_id == emp.id,
+                    HRLeaveTransaction.calendar_year == year,
+                )
+                .order_by(HRLeaveTransaction.transaction_date.asc(), HRLeaveTransaction.id.asc())
+                .all()
+            )
+            pl_opening_m = 0.0
+            pl_earned_m = 0.0
+            pl_adj_m = 0.0
+            pl_used_m = 0.0
+            pl_rev_m = 0.0
+            pl_enc_m = 0.0
+
+            ccl_prev_m = 0.0
+            ccl_earned_m = 0.0
+            ccl_adj_m = 0.0
+            ccl_used_m = 0.0
+            ccl_rev_m = 0.0
+            ccl_exp_m = 0.0
+
+            for tx in txs:
+                c = float(tx.credit_days or 0.0)
+                d = float(tx.deduction_days or 0.0)
+                ttype = tx.transaction_type
+                tx_m = tx.transaction_date.month
+                if tx.leave_type == "PL":
+                    if ttype == "Carry Forward" or tx_m < eff_month:
+                        pl_opening_m = hr_leave.round_leave(pl_opening_m + c - d)
+                    elif tx_m == eff_month:
+                        if ttype == "Credit":
+                            pl_earned_m = hr_leave.round_leave(pl_earned_m + c)
+                        elif ttype == "Adjustment":
+                            pl_adj_m = hr_leave.round_leave(pl_adj_m + c - d)
+                        elif ttype == "Used":
+                            pl_used_m = hr_leave.round_leave(pl_used_m + d)
+                        elif ttype == "Reversal":
+                            pl_rev_m = hr_leave.round_leave(pl_rev_m + c)
+                        elif ttype == "Encashment":
+                            pl_enc_m = hr_leave.round_leave(pl_enc_m + d)
+                elif tx.leave_type == "CCL":
+                    if tx_m < eff_month:
+                        ccl_prev_m = hr_leave.round_leave(ccl_prev_m + c - d)
+                    elif tx_m == eff_month:
+                        if ttype == "Credit":
+                            ccl_earned_m = hr_leave.round_leave(ccl_earned_m + c)
+                        elif ttype == "Adjustment":
+                            ccl_adj_m = hr_leave.round_leave(ccl_adj_m + c - d)
+                        elif ttype == "Used":
+                            ccl_used_m = hr_leave.round_leave(ccl_used_m + d)
+                        elif ttype == "Reversal":
+                            ccl_rev_m = hr_leave.round_leave(ccl_rev_m + c)
+                        elif ttype == "Expiry":
+                            ccl_exp_m = hr_leave.round_leave(ccl_exp_m + d)
+
+            net_pl_used_m = hr_leave.round_leave(max(0.0, pl_used_m - pl_rev_m) + pl_enc_m)
+            pl_rem_m = hr_leave.round_leave(pl_opening_m + pl_earned_m + pl_adj_m - net_pl_used_m)
+            net_ccl_used_m = hr_leave.round_leave(max(0.0, ccl_used_m - ccl_rev_m))
+            ccl_rem_m = hr_leave.round_leave(ccl_prev_m + ccl_earned_m + ccl_adj_m - net_ccl_used_m - ccl_exp_m)
+
+            rows.append({
+                "s_no": idx,
+                "employee_id": emp.id,
+                "employee_name": emp.name,
+                "employee_code": emp.employee_code,
+                "group_name": emp.group_name or "",
+                "location": emp.location or "",
+                "year": year,
+                "month": eff_month,
+                "pl_opening_balance": pl_opening_m,
+                "pl_earned": pl_earned_m,
+                "pl_used": net_pl_used_m,
+                "pl_adjustments": pl_adj_m,
+                "pl_remaining": pl_rem_m,
+                "ccl_earned": ccl_earned_m,
+                "ccl_used": net_ccl_used_m,
+                "ccl_adjustments": ccl_adj_m,
+                "ccl_expired": ccl_exp_m,
+                "ccl_remaining": ccl_rem_m,
+                "ccl_eligible_days": hr_leave.round_leave(elig),
+                "ccl_next_credit_days": next_due,
+            })
+        else:
+            rows.append({
+                "s_no": idx,
+                "employee_id": emp.id,
+                "employee_name": emp.name,
+                "employee_code": emp.employee_code,
+                "group_name": emp.group_name or "",
+                "location": emp.location or "",
+                "year": year,
+                "pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
+                "pl_earned": hr_leave.round_leave(pl.total_earned),
+                "pl_used": hr_leave.round_leave(pl.total_used),
+                "pl_adjustments": hr_leave.round_leave(pl.adjustments),
+                "pl_remaining": hr_leave.round_leave(pl.closing_balance),
+                "ccl_earned": hr_leave.round_leave(ccl.total_earned),
+                "ccl_used": hr_leave.round_leave(ccl.total_used),
+                "ccl_adjustments": hr_leave.round_leave(ccl.adjustments),
+                "ccl_expired": hr_leave.round_leave(ccl.expired),
+                "ccl_remaining": hr_leave.round_leave(ccl.closing_balance),
+                "ccl_eligible_days": hr_leave.round_leave(elig),
+                "ccl_next_credit_days": next_due,
+            })
     db.commit()
     return rows
 
@@ -3736,6 +3838,8 @@ def get_leave_popup_info(
 @router.get("/leave/balances")
 def get_leave_balances(
     year: int = Query(default=max(2026, date.today().year)),
+    mode: str = Query(default="year"),
+    month: Optional[int] = Query(default=None),
     search: Optional[str] = Query(None),
     employee_code: Optional[str] = Query(None),
     group_name: Optional[str] = Query(None),
@@ -3744,14 +3848,18 @@ def get_leave_balances(
     current_user: User = Depends(get_current_user),
 ):
     _require_hr_admin(current_user, db)
+    norm_mode = "month" if str(mode).lower() == "month" else "year"
+    eff_month = (month or date.today().month) if norm_mode == "month" else None
     employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location)
-    rows = _build_leave_balance_rows(db, year, employees)
-    return {"year": year, "employees": rows}
+    rows = _build_leave_balance_rows(db, year, employees, mode=norm_mode, month=eff_month)
+    return {"mode": norm_mode, "year": year, "month": eff_month, "employees": rows}
 
 
 @router.get("/leave/balances/export")
 def export_leave_balances(
     year: int = Query(default=max(2026, date.today().year)),
+    mode: str = Query(default="year"),
+    month: Optional[int] = Query(default=None),
     search: Optional[str] = Query(None),
     employee_code: Optional[str] = Query(None),
     group_name: Optional[str] = Query(None),
@@ -3760,15 +3868,20 @@ def export_leave_balances(
     current_user: User = Depends(get_current_user),
 ):
     _require_hr_admin(current_user, db)
+    import calendar as cal_module
     import openpyxl
 
+    norm_mode = "month" if str(mode).lower() == "month" else "year"
+    eff_month = (month or date.today().month) if norm_mode == "month" else None
     employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location)
-    rows = _build_leave_balance_rows(db, year, employees)
+    rows = _build_leave_balance_rows(db, year, employees, mode=norm_mode, month=eff_month)
 
     wb = openpyxl.Workbook()
     ws = wb.active
-    ws.title = f"Leave Balance {year}"
+    period_label = f"{cal_module.month_abbr[eff_month]}_{year}" if norm_mode == "month" else str(year)
+    ws.title = f"Leave Balance {period_label}"[:31]
 
+    period_word = "Current Month" if norm_mode == "month" else "Current Year"
     headers = [
         "S.No.",
         "Employee Name",
@@ -3776,10 +3889,10 @@ def export_leave_balances(
         "Group Name",
         "Location",
         "Paid Leave Opening Balance",
-        "Paid Leave Current Year",
+        f"Paid Leave {period_word}",
         "Paid Leave Used",
         "Paid Leave Remaining",
-        "Casual Leave Current Year",
+        f"Casual Leave {period_word}",
         "Casual Leave Used",
         "Casual Leave Remaining",
     ]
@@ -4121,7 +4234,7 @@ def manual_edit_employee_leave(
             )
             changes.append(f"PL Adj: {pl_adj:+g}d")
 
-        if pl_acc.closing_balance < 0:
+        if pl_adj < 0 and pl_acc.closing_balance < 0:
             raise HTTPException(400, "Paid Leave (PL) remaining balance cannot become negative.")
 
         # 3. Manual CL (CCL) Adjustment (+/-)
@@ -4193,3 +4306,235 @@ def manual_edit_employee_leave(
         "pl_remaining": hr_leave.round_leave(pl_acc.closing_balance),
         "ccl_remaining": hr_leave.round_leave(ccl_acc.closing_balance),
     }
+
+
+def _build_attendance_report_rows(
+    db: Session,
+    *,
+    mode: str,
+    year: int,
+    month: Optional[int],
+    employees: list[HREmployee],
+) -> tuple[int, list[dict]]:
+    import calendar as cal_module
+
+    if mode == "month":
+        m = month or date.today().month
+        if m < 1 or m > 12:
+            raise HTTPException(400, "Month must be between 1 and 12.")
+        out_of = cal_module.monthrange(year, m)[1]
+        att_q = db.query(HRAttendance).filter(
+            HRAttendance.year == year,
+            HRAttendance.month == m,
+        )
+    else:
+        out_of = 366 if cal_module.isleap(year) else 365
+        att_q = db.query(HRAttendance).filter(
+            HRAttendance.year == year,
+        )
+
+    emp_ids = [e.id for e in employees]
+    att_by_emp: dict[int, list[HRAttendance]] = {}
+    if emp_ids:
+        for rec in att_q.filter(HRAttendance.employee_id.in_(emp_ids)).all():
+            att_by_emp.setdefault(rec.employee_id, []).append(rec)
+
+    rows = []
+    for idx, emp in enumerate(employees, start=1):
+        recs = att_by_emp.get(emp.id, [])
+        p_cnt = 0.0
+        tr_cnt = 0
+        pl_cnt = 0.0
+        ccl_cnt = 0.0
+        wo_cnt = 0
+        cl_cnt = 0
+        hol_cnt = 0
+        a_cnt = 0
+        h_cnt = 0
+        ul_cnt = 0
+        ot_hrs = 0.0
+
+        for r in recs:
+            st = r.status
+            if st == "P":
+                p_cnt += 1
+            elif st == "TR":
+                tr_cnt += 1
+            elif st in ("PL", "L"):
+                dur = float(r.leave_duration) if getattr(r, "leave_duration", None) is not None else 1.0
+                pl_cnt = round(pl_cnt + dur, 2)
+            elif st == "CCL":
+                dur = float(r.leave_duration) if getattr(r, "leave_duration", None) is not None else 1.0
+                ccl_cnt = round(ccl_cnt + dur, 2)
+            elif st == "WO":
+                wo_cnt += 1
+            elif st == "CL":
+                cl_cnt += 1
+            elif st == "HOL":
+                hol_cnt += 1
+            elif st == "A":
+                a_cnt += 1
+            elif st == "H":
+                h_cnt += 1
+            elif st == "UL":
+                ul_cnt += 1
+            elif st in ("HD", "HP"):
+                p_cnt = round(p_cnt + 0.5, 2)
+                pl_cnt = round(pl_cnt + 0.5, 2)
+            if r.ot_hours:
+                ot_hrs = round(ot_hrs + float(r.ot_hours), 2)
+
+        total_present = _normalize_day_count(
+            p_cnt + tr_cnt + pl_cnt + ccl_cnt + wo_cnt + cl_cnt + hol_cnt + (h_cnt * 0.5)
+        )
+        pct = round((float(total_present) / out_of) * 100, 1) if out_of > 0 else 0.0
+
+        rows.append({
+            "s_no": idx,
+            "employee_id": emp.id,
+            "employee_name": emp.name,
+            "employee_code": emp.employee_code,
+            "designation": emp.designation or "",
+            "group_name": emp.group_name or "",
+            "location": emp.location or "",
+            "present": _normalize_day_count(p_cnt),
+            "tr": tr_cnt,
+            "pl": _normalize_day_count(pl_cnt),
+            "ccl": _normalize_day_count(ccl_cnt),
+            "wo": wo_cnt,
+            "cl": cl_cnt,
+            "hol": hol_cnt,
+            "a": a_cnt,
+            "h": h_cnt,
+            "ul": ul_cnt,
+            "ot_hours": _normalize_day_count(ot_hrs),
+            "total_present": total_present,
+            "out_of": out_of,
+            "percentage": pct,
+        })
+
+    return out_of, rows
+
+
+@router.get("/attendance/report")
+def get_attendance_report(
+    mode: str = Query(default="month"),
+    year: int = Query(default=date.today().year),
+    month: Optional[int] = Query(default=None),
+    search: Optional[str] = Query(None),
+    employee_code: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
+    location: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    norm_mode = "year" if str(mode).lower() == "year" else "month"
+    eff_month = (month or date.today().month) if norm_mode == "month" else None
+    employees = _filtered_leave_employees(
+        db,
+        search=search,
+        employee_code=employee_code,
+        group_name=group_name,
+        location=location,
+    )
+    out_of, rows = _build_attendance_report_rows(
+        db, mode=norm_mode, year=year, month=eff_month, employees=employees
+    )
+    return {
+        "mode": norm_mode,
+        "year": year,
+        "month": eff_month,
+        "out_of": out_of,
+        "employees": rows,
+    }
+
+
+@router.get("/attendance/report/export")
+def export_attendance_report(
+    mode: str = Query(default="month"),
+    year: int = Query(default=date.today().year),
+    month: Optional[int] = Query(default=None),
+    search: Optional[str] = Query(None),
+    employee_code: Optional[str] = Query(None),
+    group_name: Optional[str] = Query(None),
+    location: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    import calendar as cal_module
+    import openpyxl
+
+    norm_mode = "year" if str(mode).lower() == "year" else "month"
+    eff_month = (month or date.today().month) if norm_mode == "month" else None
+    employees = _filtered_leave_employees(
+        db,
+        search=search,
+        employee_code=employee_code,
+        group_name=group_name,
+        location=location,
+    )
+    out_of, rows = _build_attendance_report_rows(
+        db, mode=norm_mode, year=year, month=eff_month, employees=employees
+    )
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    period_label = f"{cal_module.month_abbr[eff_month]}_{year}" if norm_mode == "month" else f"Full_Year_{year}"
+    ws.title = f"Attendance_{period_label}"[:31]
+
+    headers = [
+        "S.No.",
+        "Employee Name",
+        "Employee Code",
+        "Designation",
+        "Group",
+        "Location",
+        "Present (P)",
+        "Travel (TR)",
+        "Paid Leave / Half Day (PL)",
+        "Casual Leave (CCL)",
+        "Weekly Off (WO)",
+        "Compensatory Leave (CL)",
+        "Holiday (HOL)",
+        "Absent (A)",
+        "Half Day (H)",
+        "Unpaid Leave (UL)",
+        "Overtime (OT Hrs)",
+        "Total Present",
+        "Out Of",
+        "Percentage (%)",
+    ]
+    ws.append(headers)
+    style_header_row(ws, len(headers))
+
+    for r in rows:
+        ws.append([
+            r["s_no"],
+            r["employee_name"],
+            r["employee_code"],
+            r["designation"],
+            r["group_name"],
+            r["location"],
+            r["present"],
+            r["tr"],
+            r["pl"],
+            r["ccl"],
+            r["wo"],
+            r["cl"],
+            r["hol"],
+            r["a"],
+            r["h"],
+            r["ul"],
+            r["ot_hours"],
+            r["total_present"],
+            r["out_of"],
+            f"{r['percentage']}%",
+        ])
+
+    for col in ws.columns:
+        max_len = max(len(str(cell.value or "")) for cell in col)
+        ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 4, 10), 30)
+
+    return make_excel_response(wb, f"Attendance_Report_{period_label}.xlsx")
