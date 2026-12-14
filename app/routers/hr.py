@@ -1328,6 +1328,8 @@ def get_monthly_attendance(
             if s in ("PL", "L", "CCL"):
                 dur = float(rec.leave_duration) if getattr(rec, "leave_duration", None) is not None else 1.0
                 counts[s] = round(counts[s] + dur, 2)
+                if dur == 0.5:
+                    counts["P"] = round(counts["P"] + 0.5, 2)
             elif s in ("HD", "HP"):
                 counts["P"] = round(counts["P"] + 0.5, 2)
                 counts["PL"] = round(counts["PL"] + 0.5, 2)
@@ -2381,7 +2383,11 @@ def _normalize_day_count(val: float):
 def _summarize_attendance_records(att_records, half_day_factor: float = 0.5) -> dict:
     """Count attendance statuses and compute total paid days from HRAttendance rows."""
     half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
-    present = _normalize_day_count(sum(1 for a in att_records if a.status == "P") + half_paid * 0.5)
+    half_leave_worked = sum(
+        0.5 for a in att_records
+        if a.status in ("PL", "L", "CCL") and getattr(a, "leave_duration", None) == 0.5
+    )
+    present = _normalize_day_count(sum(1 for a in att_records if a.status == "P") + half_paid * 0.5 + half_leave_worked)
     travel = sum(1 for a in att_records if a.status == "TR")
     absent = sum(1 for a in att_records if a.status == "A")
     half = sum(1 for a in att_records if a.status == "H")
@@ -2811,7 +2817,11 @@ def preview_salary(
     ).all()
 
     half_paid = sum(1 for a in att_records if a.status in ("HD", "HP"))
-    present = _normalize_day_count(sum(1 for a in att_records if a.status == "P") + half_paid * 0.5)
+    half_leave_worked = sum(
+        0.5 for a in att_records
+        if a.status in ("PL", "L", "CCL") and getattr(a, "leave_duration", None) == 0.5
+    )
+    present = _normalize_day_count(sum(1 for a in att_records if a.status == "P") + half_paid * 0.5 + half_leave_worked)
     travel = sum(1 for a in att_records if a.status == "TR")
     absent = sum(1 for a in att_records if a.status == "A")
     half = sum(1 for a in att_records if a.status == "H")
@@ -4363,9 +4373,13 @@ def _build_attendance_report_rows(
             elif st in ("PL", "L"):
                 dur = float(r.leave_duration) if getattr(r, "leave_duration", None) is not None else 1.0
                 pl_cnt = round(pl_cnt + dur, 2)
+                if dur == 0.5:
+                    p_cnt = round(p_cnt + 0.5, 2)
             elif st == "CCL":
                 dur = float(r.leave_duration) if getattr(r, "leave_duration", None) is not None else 1.0
                 ccl_cnt = round(ccl_cnt + dur, 2)
+                if dur == 0.5:
+                    p_cnt = round(p_cnt + 0.5, 2)
             elif st == "WO":
                 wo_cnt += 1
             elif st == "CL":
