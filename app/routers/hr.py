@@ -3794,10 +3794,12 @@ def _build_leave_balance_rows(
                 "year": year,
                 "month": eff_month,
                 "pl_opening_balance": pl_opening_m,
+                "yearly_pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
                 "pl_earned": pl_earned_m,
                 "pl_used": net_pl_used_m,
                 "pl_adjustments": pl_adj_m,
                 "pl_remaining": pl_rem_m,
+                "yearly_pl_remaining": hr_leave.round_leave(pl.closing_balance),
                 "ccl_earned": ccl_earned_m,
                 "ccl_used": net_ccl_used_m,
                 "ccl_adjustments": ccl_adj_m,
@@ -3816,10 +3818,12 @@ def _build_leave_balance_rows(
                 "location": emp.location or "",
                 "year": year,
                 "pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
+                "yearly_pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
                 "pl_earned": hr_leave.round_leave(pl.total_earned),
                 "pl_used": hr_leave.round_leave(pl.total_used),
                 "pl_adjustments": hr_leave.round_leave(pl.adjustments),
                 "pl_remaining": hr_leave.round_leave(pl.closing_balance),
+                "yearly_pl_remaining": hr_leave.round_leave(pl.closing_balance),
                 "ccl_earned": hr_leave.round_leave(ccl.total_earned),
                 "ccl_used": hr_leave.round_leave(ccl.total_used),
                 "ccl_adjustments": hr_leave.round_leave(ccl.adjustments),
@@ -4244,9 +4248,6 @@ def manual_edit_employee_leave(
             )
             changes.append(f"PL Adj: {pl_adj:+g}d")
 
-        if pl_adj < 0 and pl_acc.closing_balance < 0:
-            raise HTTPException(400, "Paid Leave (PL) remaining balance cannot become negative.")
-
         # 3. Manual CL (CCL) Adjustment (+/-)
         ccl_adj = hr_leave.round_leave(payload.ccl_adjustment_days or 0.0)
         if ccl_adj != 0:
@@ -4277,8 +4278,6 @@ def manual_edit_employee_leave(
             ccl_acc = hr_leave.recompute_account_from_ledger(
                 db, payload.employee_id, "CCL", payload.calendar_year
             )
-            if ccl_acc.closing_balance < 0:
-                raise HTTPException(400, "Casual Leave (CL) remaining balance cannot become negative.")
             changes.append(f"CL Adj: {ccl_adj:+g}d")
 
         # Re-sync any already-initialized future years so PL carry-forward propagates
