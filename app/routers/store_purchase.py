@@ -8974,14 +8974,20 @@ def update_cash_purchase(receipt_id: int, payload: CashPurchasePayload, user: Us
 
 
 @router.post("/purchase-orders")
-
-
-
-
-
-
-
 def create_order(payload: OrderPayload, user: User = Depends(store_admin), db: Session = Depends(get_db)):
+    try:
+        return _create_order_impl(payload, user, db)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise HTTPException(status_code=500, detail=f"PO Error: {type(exc).__name__}: {exc}")
+
+
+def _create_order_impl(payload: OrderPayload, user: User, db: Session):
 
 
 
