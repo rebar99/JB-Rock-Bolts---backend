@@ -105,9 +105,13 @@ def _load_daily_config(db: Session) -> dict:
     item_levels = parsed.get("item_levels") if isinstance(parsed, dict) else {}
     if not isinstance(item_levels, dict):
         item_levels = {}
+    daily_signatures = parsed.get("daily_signatures") if isinstance(parsed, dict) else None
+    if not isinstance(daily_signatures, list):
+        daily_signatures = ["Stores Officer", "QC Engineer", "Factory Manager"]
     return {
         "selected_groups": selected,
         "item_levels": item_levels,
+        "daily_signatures": [str(s).strip() for s in daily_signatures if str(s).strip()],
         "updated_by": row[1],
         "updated_at": row[2],
     }
@@ -129,6 +133,40 @@ def _daily_allowed_map(db: Session) -> dict[str, set[str]]:
 class DailyWiseConfigPayload(BaseModel):
     selected_groups: Optional[dict[str, list[str]]] = None
     item_levels: Optional[dict[str, dict]] = None
+    daily_signatures: Optional[list[str]] = None
+
+
+def _build_daily_signatories_for_report(db: Session, cfg: dict) -> list[dict]:
+    selected_desigs = cfg.get("daily_signatures")
+    if selected_desigs is None:
+        selected_desigs = ["Stores Officer", "QC Engineer", "Factory Manager"]
+    if not selected_desigs:
+        return []
+    ensure_default_signatories(db)
+    db_sigs = (
+        db.query(StoreReportSignatory)
+        .filter(StoreReportSignatory.is_active.is_(True))
+        .all()
+    )
+    by_desig = {(s.designation or "").strip().lower(): s for s in db_sigs if s.designation}
+    result = []
+    for idx, desig in enumerate(selected_desigs, start=1):
+        d_clean = str(desig or "").strip()
+        if not d_clean:
+            continue
+        matched = by_desig.get(d_clean.lower())
+        sig_url = matched.signature_url if matched else None
+        result.append(
+            {
+                "id": matched.id if matched else -idx,
+                "designation": d_clean,
+                "employee_name": matched.employee_name if matched else "",
+                "is_verified": bool(sig_url),
+                "signature_url": sig_url,
+                "signature_data_uri": signature_to_data_uri(sig_url) if sig_url else None,
+            }
+        )
+    return result
 
 
 class DailyVerifyPayload(BaseModel):
@@ -457,7 +495,25 @@ def get_daily_wise_config(
     user: User = Depends(store_user),
     db: Session = Depends(get_db),
 ):
-    return _load_daily_config(db)
+    cfg = _load_daily_config(db)
+    ensure_default_signatories(db)
+    db_sigs = (
+        db.query(StoreReportSignatory)
+        .filter(StoreReportSignatory.is_active.is_(True))
+        .order_by(StoreReportSignatory.sequence.asc(), StoreReportSignatory.id.asc())
+        .all()
+    )
+    cfg["available_signatories"] = [
+        {
+            "id": s.id,
+            "designation": s.designation,
+            "employee_name": s.employee_name,
+            "has_signature": bool(s.signature_url),
+        }
+        for s in db_sigs
+        if s.designation
+    ]
+    return cfg
 
 
 @router.put("/reports/daily-wise-config")
@@ -513,9 +569,28 @@ def update_daily_wise_config(
     else:
         cleaned_levels = current_cfg.get("item_levels") or {}
 
+    if payload.daily_signatures is not None:
+        if not getattr(user, "is_super_admin", False):
+            raise HTTPException(status_code=403, detail="Only Super Admin can configure Daily Wise Report signatures.")
+        cleaned_sigs = []
+        seen_sigs = set()
+        for s in payload.daily_signatures:
+            s_clean = str(s or "").strip()
+            if s_clean and s_clean.lower() not in seen_sigs:
+                seen_sigs.add(s_clean.lower())
+                cleaned_sigs.append(s_clean)
+    else:
+        cleaned_sigs = current_cfg.get("daily_signatures")
+        if cleaned_sigs is None:
+            cleaned_sigs = ["Stores Officer", "QC Engineer", "Factory Manager"]
+
     now_iso = datetime.utcnow().isoformat()
     updater = getattr(user, "name", None) or getattr(user, "email", None) or "Admin"
-    config_str = json.dumps({"selected_groups": cleaned_groups, "item_levels": cleaned_levels})
+    config_str = json.dumps({
+        "selected_groups": cleaned_groups,
+        "item_levels": cleaned_levels,
+        "daily_signatures": cleaned_sigs,
+    })
 
     existing = db.execute(text("SELECT id FROM store_daily_report_config WHERE id = 1")).fetchone()
     if existing:
@@ -536,6 +611,7 @@ def update_daily_wise_config(
     return {
         "selected_groups": cleaned_groups,
         "item_levels": cleaned_levels,
+        "daily_signatures": cleaned_sigs,
         "updated_by": updater,
         "updated_at": now_iso,
     }
@@ -617,7 +693,9 @@ def get_group_wise_stock_report(
         item_levels_map=levels_map,
     )
     if daily_only:
-        data["verification"] = build_daily_verification_status(db, report_date=data["date_to"], current_user=user)
+        data["verification"] = {
+            "signatories": _build_daily_signatories_for_report(db, cfg),
+        }
     else:
         month_key = data["date_to"][:7]
         data["verification"] = build_verification_status(db, month_key=month_key, current_user=user)
@@ -786,11 +864,11 @@ def export_group_wise_stock_excel(
     )
     # Re-validate verification status fresh from DB at export time
     if daily_only:
-        verification = build_daily_verification_status(db, report_date=data["date_to"], current_user=user)
+        signatories = _build_daily_signatories_for_report(db, cfg)
     else:
         month_key = data["date_to"][:7]
         verification = build_verification_status(db, month_key=month_key, current_user=user)
-    signatories = verification.get("signatories") or []
+        signatories = verification.get("signatories") or []
     sig_cache: dict = {}
     wb = Workbook()
     used_titles: set[str] = set()
@@ -923,6 +1001,7 @@ def export_group_wise_stock_excel(
                 elif 3 <= col_idx <= 12:
                     c.alignment = Alignment(horizontal="center", vertical="center")
 
+        _append_signature_block_excel(dws, signatories, max_col=15, sig_cache=sig_cache)
         dws.page_setup.orientation = dws.ORIENTATION_LANDSCAPE
         dws.page_setup.paperSize = dws.PAPERSIZE_A4
         dws.sheet_properties.pageSetUpPr.fitToPage = True
