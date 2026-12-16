@@ -923,7 +923,6 @@ def export_group_wise_stock_excel(
                 elif 3 <= col_idx <= 12:
                     c.alignment = Alignment(horizontal="center", vertical="center")
 
-        _append_signature_block_excel(dws, signatories, max_col=15, sig_cache=sig_cache)
         dws.page_setup.orientation = dws.ORIENTATION_LANDSCAPE
         dws.page_setup.paperSize = dws.PAPERSIZE_A4
         dws.sheet_properties.pageSetUpPr.fitToPage = True
