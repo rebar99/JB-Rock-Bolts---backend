@@ -987,6 +987,12 @@ async def lifespan(app: FastAPI):
                     if col_name not in wo_cols:
                         conn.execute(text(f"ALTER TABLE store_work_orders ADD COLUMN {col_name} {col_def}"))
                         logger.info(f"[Migration] Added store_work_orders.{col_name}")
+            # Allow long PO item descriptions without VARCHAR(300)/(500) truncation
+            try:
+                conn.execute(text("ALTER TABLE store_purchase_orders MODIFY COLUMN item_name TEXT NOT NULL"))
+                conn.execute(text("ALTER TABLE store_purchase_order_lines MODIFY COLUMN item_description TEXT NOT NULL"))
+            except Exception:
+                pass
     except Exception:
         logger.exception("Could not ensure store PO freight GST schema; API startup aborted.")
         raise
