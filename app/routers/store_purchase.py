@@ -3391,8 +3391,11 @@ def _repair_legacy_first_stage(order: StorePurchaseOrder, db: Session) -> bool:
 def _notify_po_user(user_id: int | None, title: str, message: str, order: StorePurchaseOrder, db=None):
     if not user_id:
         return
-    from app import notifications
-    notifications.notify_user(user_id, title, message, order_id=order.id)
+    try:
+        from app import notifications
+        notifications.notify_user(user_id, title, message, order_id=order.id)
+    except Exception:
+        pass
     if db is not None:
         try:
             existing = db.query(StorePONotification).filter(
@@ -9385,41 +9388,18 @@ def create_order(payload: OrderPayload, user: User = Depends(store_admin), db: S
 
 
 
-    db.commit(); db.refresh(order)
-
-
-
-
-
-
+    try:
+        db.commit(); db.refresh(order)
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Database error saving PO: {exc}")
 
     if applicable_levels:
-
-
-
         first_approvers = {a.approver_id for a in order.approvals
-
-
-
                            if a.approval_cycle == order.approval_cycle and a.workflow_role in {"checked_by", "approver"}}
-
-
-
         for approver_id in first_approvers:
-
-
-
             _notify_po_user(approver_id, "New Purchase Order Pending Approval",
-
-
-
                             f"PO {order.order_number} submitted by {user.name} is awaiting your approval.", order, db=db)
-
-
-
-
-
-
 
     # Auto-advance the sequence counter for this company if order number matched or exceeded next_number
     try:
@@ -9433,13 +9413,10 @@ def create_order(payload: OrderPayload, user: User = Depends(store_admin), db: S
     except Exception:
         pass
 
-    log_activity(db, "Store PO Created", "StorePurchaseOrder", f"Created Store PO {order.order_number} for {order.supplier}.", user.name, entity_id=order.id, entity_name=order.order_number, workspace="Store")
-
-
-
-
-
-
+    try:
+        log_activity(db, "Store PO Created", "StorePurchaseOrder", f"Created Store PO {order.order_number} for {order.supplier}.", user.name, entity_id=order.id, entity_name=order.order_number, workspace="Store")
+    except Exception:
+        pass
 
     return _order_response(order, db=db)
 
