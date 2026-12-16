@@ -464,6 +464,178 @@ class StorePurchaseMaterialReceiptLine(Base):
     receipt = relationship("StorePurchaseMaterialReceipt", back_populates="lines")
 
 
+class StoreWorkOrder(Base):
+    """Store Work Order (e.g., Hydra Work Order) with independent approval workflow."""
+    __tablename__ = "store_work_orders"
+
+    id = Column(Integer, primary_key=True)
+    order_number = Column(String(100), nullable=False, index=True)
+    title = Column(String(200), nullable=False, default="HYDRA WORK ORDER", server_default="HYDRA WORK ORDER")
+    company = Column(String(100), nullable=False, default="RE-Bar Couplers India Private Limited", server_default="RE-Bar Couplers India Private Limited")
+    wo_date = Column(Date, nullable=True)
+
+    # 1. Vendor Details
+    vendor_name = Column(String(200), nullable=False)
+    vendor_contact = Column(String(200), nullable=True)
+    vendor_address = Column(Text, nullable=True)
+    vendor_gst = Column(String(50), nullable=True)
+
+    # 2. Hydra / Machine & Work Details
+    hydra_capacity = Column(String(150), nullable=True)
+    vehicle_reg_no = Column(String(150), nullable=True)
+    operator_name = Column(String(200), nullable=True)
+    work_location = Column(Text, nullable=True)
+    work_start_date = Column(Date, nullable=True)
+    completion_date = Column(Date, nullable=True)
+    payment_terms = Column(String(300), nullable=True)
+
+    # 3. Totals
+    basic_amount = Column(Float, nullable=False, default=0)
+    gst_rate = Column(Float, nullable=False, default=0)
+    gst_amount = Column(Float, nullable=False, default=0)
+    freight_charges = Column(Float, nullable=False, default=0, server_default="0")
+    total_amount = Column(Float, nullable=False, default=0)
+
+    # 4. Terms & Conditions (JSON list of strings)
+    terms_conditions = Column(Text, nullable=True)
+
+    status = Column(String(30), nullable=False, default="Pending Approval")
+    approval_cycle = Column(Integer, nullable=False, default=1, server_default="1")
+    short_closed = Column(Boolean, default=False, nullable=False, server_default="0")
+    short_closed_at = Column(DateTime, nullable=True)
+    short_closed_by = Column(String(100), nullable=True)
+    short_closed_reason = Column(Text, nullable=True)
+    bill_file_url = Column(String(500), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    created_by = Column(String(100), nullable=True)
+    created_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+
+    # Soft-delete fields
+    is_deleted = Column(Boolean, default=False, nullable=False, server_default="0")
+    deleted_at = Column(DateTime, nullable=True)
+    deleted_by = Column(String(100), nullable=True)
+    permanent_delete_at = Column(DateTime, nullable=True)
+
+    line_items = relationship("StoreWorkOrderLine", back_populates="work_order", cascade="all, delete-orphan", order_by="StoreWorkOrderLine.line_number")
+    approvals = relationship("StoreWorkOrderApproval", back_populates="work_order", cascade="all, delete-orphan", order_by="StoreWorkOrderApproval.level_order, StoreWorkOrderApproval.id")
+    activities = relationship("StoreWorkOrderActivity", back_populates="work_order", cascade="all, delete-orphan", order_by="StoreWorkOrderActivity.created_at.desc()")
+
+
+class StoreWorkOrderLine(Base):
+    __tablename__ = "store_work_order_lines"
+
+    id = Column(Integer, primary_key=True)
+    work_order_id = Column(Integer, ForeignKey("store_work_orders.id"), nullable=False, index=True)
+    line_number = Column(Integer, nullable=False)
+    description = Column(String(500), nullable=False)
+    quantity = Column(Float, nullable=True)
+    rate = Column(Float, nullable=True)
+    amount = Column(Float, nullable=False, default=0)
+
+    work_order = relationship("StoreWorkOrder", back_populates="line_items")
+
+
+class WOApprovalLevel(Base):
+    """Super-admin configured, amount-based Store Work Order approval rule (separate from PO)."""
+    __tablename__ = "wo_approval_levels"
+
+    id = Column(Integer, primary_key=True)
+    name = Column(String(100), nullable=False)
+    min_amount = Column(Float, nullable=False, default=0)
+    max_amount = Column(Float, nullable=True)
+    approval_rule = Column(String(10), nullable=False, default="any")
+    is_enabled = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, server_default=func.now())
+    checked_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    checked_by_signature_url = Column(String(500), nullable=True)
+    approved_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    approved_by_signature_url = Column(String(500), nullable=True)
+
+    approvers = relationship("WOApprovalLevelApprover", back_populates="level", cascade="all, delete-orphan")
+    checked_by_user = relationship("User", foreign_keys="[WOApprovalLevel.checked_by_user_id]", uselist=False)
+    approved_by_user = relationship("User", foreign_keys="[WOApprovalLevel.approved_by_user_id]", uselist=False)
+
+
+class WOApprovalLevelApprover(Base):
+    __tablename__ = "wo_approval_level_approvers"
+    __table_args__ = (UniqueConstraint("level_id", "user_id", name="uq_wo_level_approver"),)
+
+    id = Column(Integer, primary_key=True)
+    level_id = Column(Integer, ForeignKey("wo_approval_levels.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+
+    level = relationship("WOApprovalLevel", back_populates="approvers")
+    user = relationship("User")
+
+
+class WOPreparedBySignature(Base):
+    """Prepared-By signatories for Store Work Orders."""
+    __tablename__ = "wo_prepared_by_signatures"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, unique=True)
+    user_name = Column(String(100), nullable=True)
+    signature_url = Column(String(500), nullable=True)
+    display_order = Column(Integer, nullable=False, default=0)
+    added_by = Column(String(100), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    user = relationship("User")
+
+
+class StoreWOSequenceConfig(Base):
+    """Super-admin configured Work Order starting sequence and prefix per company."""
+    __tablename__ = "store_wo_sequence_config"
+
+    id = Column(Integer, primary_key=True)
+    company = Column(String(150), unique=True, nullable=False, index=True)
+    prefix = Column(String(50), default="")
+    next_number = Column(Integer, nullable=False, default=1)
+    updated_by = Column(String(100), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class StoreWorkOrderApproval(Base):
+    """Snapshot of assigned approver for a Store Work Order."""
+    __tablename__ = "store_work_order_approvals"
+
+    id = Column(Integer, primary_key=True)
+    work_order_id = Column(Integer, ForeignKey("store_work_orders.id"), nullable=False, index=True)
+    level_id = Column(Integer, ForeignKey("wo_approval_levels.id"), nullable=False)
+    level_name = Column(String(100), nullable=False)
+    level_order = Column(Integer, nullable=False, default=1)
+    approval_rule = Column(String(10), nullable=False, default="any")
+    approver_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    approver_name = Column(String(100), nullable=True)
+    action = Column(String(20), nullable=False, default="Pending")
+    action_at = Column(DateTime, nullable=True)
+    rejection_reason = Column(Text, nullable=True)
+    remarks = Column(Text, nullable=True)
+    workflow_role = Column(String(30), nullable=False, default="approver")
+    signature_url = Column(String(500), nullable=True)
+    next_approver_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    next_approver_name = Column(String(100), nullable=True)
+    next_signature_url = Column(String(500), nullable=True)
+    approval_cycle = Column(Integer, nullable=False, default=1, server_default="1")
+
+    work_order = relationship("StoreWorkOrder", back_populates="approvals")
+    approver = relationship("User", foreign_keys=[approver_id])
+
+
+class StoreWorkOrderActivity(Base):
+    """Audit trail for Store Work Orders."""
+    __tablename__ = "store_work_order_activities"
+
+    id = Column(Integer, primary_key=True)
+    work_order_id = Column(Integer, ForeignKey("store_work_orders.id"), nullable=False, index=True)
+    action = Column(String(50), nullable=False)
+    details = Column(String(500), nullable=True)
+    performed_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    work_order = relationship("StoreWorkOrder", back_populates="activities")
+
+
 class ItemMasterItem(Base):
     __tablename__ = "item_master"
 

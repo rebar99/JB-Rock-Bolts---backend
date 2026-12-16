@@ -35,6 +35,7 @@ from app.routers import recently_deleted
 from app.routers import credit_notes
 from app.routers import application_access
 from app.routers import store_purchase
+from app.routers import store_work_orders
 from app.routers import store_group_stock_report
 from app.routers import store_report_signatures
 from app.routers import accounts
@@ -968,6 +969,24 @@ async def lifespan(app: FastAPI):
                     "ADD COLUMN freight_gst_type VARCHAR(20) NOT NULL DEFAULT 'With GST'"
                 ))
                 logger.info("[Migration] Added store_purchase_order_details.freight_gst_type")
+            if inspect(conn).has_table("store_work_orders"):
+                wo_cols = {c["name"] for c in inspect(conn).get_columns("store_work_orders")}
+                if "freight_charges" not in wo_cols:
+                    conn.execute(text(
+                        "ALTER TABLE store_work_orders "
+                        "ADD COLUMN freight_charges FLOAT NOT NULL DEFAULT 0"
+                    ))
+                    logger.info("[Migration] Added store_work_orders.freight_charges")
+                for col_name, col_def in [
+                    ("short_closed", "BOOLEAN NOT NULL DEFAULT 0"),
+                    ("short_closed_at", "DATETIME NULL"),
+                    ("short_closed_by", "VARCHAR(100) NULL"),
+                    ("short_closed_reason", "TEXT NULL"),
+                    ("bill_file_url", "VARCHAR(500) NULL"),
+                ]:
+                    if col_name not in wo_cols:
+                        conn.execute(text(f"ALTER TABLE store_work_orders ADD COLUMN {col_name} {col_def}"))
+                        logger.info(f"[Migration] Added store_work_orders.{col_name}")
     except Exception:
         logger.exception("Could not ensure store PO freight GST schema; API startup aborted.")
         raise
@@ -1522,6 +1541,7 @@ app.include_router(recently_deleted.router)
 app.include_router(credit_notes.router)
 app.include_router(application_access.router)
 app.include_router(store_purchase.router)
+app.include_router(store_work_orders.router)
 app.include_router(store_group_stock_report.router)
 app.include_router(store_report_signatures.router)
 app.include_router(accounts.router)

@@ -1,14 +1,17 @@
 from datetime import date, datetime
+import json
 from pathlib import Path
 import re
 import struct
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
+from sqlalchemy import text
 from sqlalchemy.orm import Session, selectinload
 
 from app.database import get_db
@@ -16,10 +19,16 @@ from app.models.models import (
     StorePOItemMasterItem,
     StorePurchaseItem,
     StorePurchaseStockTransaction,
+    StoreReportSignatory,
     User,
 )
-from app.routers.store_purchase import store_user
-from app.routers.store_report_signatures import build_verification_status, load_signature_bytes_and_meta
+from app.routers.store_purchase import store_admin, store_user
+from app.routers.store_report_signatures import (
+    build_verification_status,
+    ensure_default_signatories,
+    load_signature_bytes_and_meta,
+    signature_to_data_uri,
+)
 from app.routers.upload_helpers import make_excel_response
 
 router = APIRouter(prefix="/api/store-purchase", tags=["Store Purchase Reports"])
@@ -63,11 +72,172 @@ def _clean_num(val: float, digits: int = 4) -> float:
     return 0.0 if abs(rounded) < 1e-9 else rounded
 
 
+def _ensure_daily_config_table(db: Session) -> None:
+    db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS store_daily_report_config (
+                id INT PRIMARY KEY,
+                config_json LONGTEXT NOT NULL,
+                updated_by VARCHAR(255) NULL,
+                updated_at VARCHAR(64) NULL
+            )
+            """
+        )
+    )
+    db.commit()
+
+
+def _load_daily_config(db: Session) -> dict:
+    _ensure_daily_config_table(db)
+    row = db.execute(
+        text("SELECT config_json, updated_by, updated_at FROM store_daily_report_config WHERE id = 1")
+    ).fetchone()
+    if not row:
+        return {"selected_groups": {}, "updated_by": None, "updated_at": None}
+    try:
+        parsed = json.loads(row[0] or "{}")
+    except Exception:
+        parsed = {}
+    selected = parsed.get("selected_groups") if isinstance(parsed, dict) else {}
+    if not isinstance(selected, dict):
+        selected = {}
+    item_levels = parsed.get("item_levels") if isinstance(parsed, dict) else {}
+    if not isinstance(item_levels, dict):
+        item_levels = {}
+    return {
+        "selected_groups": selected,
+        "item_levels": item_levels,
+        "updated_by": row[1],
+        "updated_at": row[2],
+    }
+
+
+def _daily_allowed_map(db: Session) -> dict[str, set[str]]:
+    cfg = _load_daily_config(db)
+    selected = cfg.get("selected_groups") or {}
+    allowed: dict[str, set[str]] = {}
+    for g_name, items in selected.items():
+        if not isinstance(g_name, str) or not isinstance(items, list):
+            continue
+        cleaned_items = {str(it).strip().lower() for it in items if str(it).strip()}
+        if cleaned_items:
+            allowed[g_name.strip().lower()] = cleaned_items
+    return allowed
+
+
+class DailyWiseConfigPayload(BaseModel):
+    selected_groups: Optional[dict[str, list[str]]] = None
+    item_levels: Optional[dict[str, dict]] = None
+
+
+class DailyVerifyPayload(BaseModel):
+    report_date: str
+
+
+def _ensure_daily_verify_table(db: Session) -> None:
+    db.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS store_daily_report_verification (
+                id INT AUTO_INCREMENT PRIMARY KEY,
+                report_date VARCHAR(10) NOT NULL,
+                user_id INT NOT NULL,
+                user_name VARCHAR(255) NULL,
+                designation VARCHAR(255) NULL,
+                verified_at DATETIME NOT NULL,
+                UNIQUE KEY uq_daily_verify_date_user (report_date, user_id)
+            )
+            """
+        )
+    )
+    db.commit()
+
+
+def _validate_report_date(val: str) -> str:
+    s = str(val or "").strip()[:10]
+    try:
+        date.fromisoformat(s)
+    except Exception:
+        raise HTTPException(status_code=422, detail="Invalid report_date. Expected YYYY-MM-DD.")
+    return s
+
+
+def build_daily_verification_status(db: Session, report_date: str, current_user: Optional[User] = None) -> dict:
+    r_date = _validate_report_date(report_date)
+    ensure_default_signatories(db)
+    _ensure_daily_verify_table(db)
+
+    signatories = (
+        db.query(StoreReportSignatory)
+        .filter(StoreReportSignatory.is_active.is_(True))
+        .order_by(StoreReportSignatory.sequence.asc(), StoreReportSignatory.id.asc())
+        .all()
+    )
+    rows = db.execute(
+        text(
+            "SELECT user_id, user_name, designation, verified_at FROM store_daily_report_verification WHERE report_date = :rdate"
+        ),
+        {"rdate": r_date},
+    ).fetchall()
+    verify_by_user = {r[0]: {"user_name": r[1], "designation": r[2], "verified_at": r[3]} for r in rows}
+
+    current_user_id = current_user.id if current_user else None
+    is_current_user_signatory = False
+    current_user_verified = False
+    sig_payload = []
+
+    for sig in signatories:
+        v = verify_by_user.get(sig.user_id) if sig.user_id is not None else None
+        is_verified = v is not None
+        if current_user_id is not None and sig.user_id is not None and sig.user_id == current_user_id and sig.is_active:
+            is_current_user_signatory = True
+            current_user_verified = is_verified
+        v_at = v["verified_at"] if v else None
+        sig_payload.append(
+            {
+                "id": sig.id,
+                "user_id": sig.user_id,
+                "employee_name": sig.employee_name,
+                "designation": sig.designation,
+                "sequence": sig.sequence,
+                "is_active": sig.is_active,
+                "is_verified": is_verified,
+                "verified_at": v_at.isoformat() if hasattr(v_at, "isoformat") else (str(v_at) if v_at else None),
+                "verified_by_name": v["user_name"] if v else None,
+                "signature_url": sig.signature_url if is_verified else None,
+                "signature_data_uri": signature_to_data_uri(sig.signature_url) if (is_verified and sig.signature_url) else None,
+            }
+        )
+
+    can_verify = False
+    verify_lock_reason = None
+    if current_user is None:
+        verify_lock_reason = "Login required to verify."
+    elif not is_current_user_signatory:
+        verify_lock_reason = "Only configured active signatories can verify this report."
+    elif current_user_verified:
+        verify_lock_reason = f"You have already verified the Daily Wise Report for {r_date}."
+    else:
+        can_verify = True
+
+    return {
+        "month_key": r_date,
+        "report_date": r_date,
+        "signatories": sig_payload,
+        "can_verify": can_verify,
+        "current_user_verified": current_user_verified,
+        "verify_lock_reason": verify_lock_reason,
+    }
+
+
 def build_group_wise_stock_data(
     db: Session,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
     group_filter: Optional[str] = None,
+    allowed_items_by_group: Optional[dict[str, set[str]]] = None,
+    item_levels_map: Optional[dict[str, dict]] = None,
 ) -> dict:
     today = date.today()
     d_from = date_from or today.replace(day=1)
@@ -114,12 +284,23 @@ def build_group_wise_stock_data(
     items_by_group: dict[str, list[StorePurchaseItem]] = {k: [] for k in canonical_groups}
     for it in inv_items:
         g = (it.name or "").strip() or "Uncategorized"
-        items_by_group.setdefault(g.lower(), []).append(it)
+        g_key = g.lower()
+        if allowed_items_by_group is not None:
+            allowed_set = allowed_items_by_group.get(g_key)
+            if not allowed_set:
+                continue
+            item_label = ((it.stock_item or "").strip() or g).lower()
+            if item_label not in allowed_set:
+                continue
+        items_by_group.setdefault(g_key, []).append(it)
+
+    if allowed_items_by_group is not None:
+        available_groups = [g for g in available_groups if g.lower() in allowed_items_by_group]
 
     target_group_names = (
         [selected_group_display]
-        if selected_group_norm and selected_group_norm in canonical_groups
-        else ([selected_group_display] if selected_group_display else available_groups)
+        if selected_group_norm and selected_group_norm in canonical_groups and (allowed_items_by_group is None or selected_group_norm in allowed_items_by_group)
+        else ([selected_group_display] if (selected_group_display and allowed_items_by_group is None) else available_groups)
     )
 
     groups_payload = []
@@ -202,17 +383,31 @@ def build_group_wise_stock_data(
             bucket["issue_qty"] = _clean_num(bucket["issue_qty"] + issue_qty)
             bucket["closing_qty"] = _clean_num(bucket["closing_qty"] + closing_qty)
 
+            item_name_clean = (item.stock_item or "").strip() or g_name
+            level_entry = None
+            if item_levels_map:
+                level_entry = (
+                    item_levels_map.get(str(item.id))
+                    or item_levels_map.get(f"{g_key}::{item_name_clean.lower()}")
+                )
+            min_lvl = _clean_num(float(level_entry.get("min_level") or 0)) if isinstance(level_entry, dict) else 0.0
+            max_lvl = _clean_num(float(level_entry.get("max_level") or 0)) if isinstance(level_entry, dict) else 0.0
+            qty_to_buy = _clean_num(float(level_entry.get("qty_to_buy") or 0)) if isinstance(level_entry, dict) else 0.0
+
             item_rows.append(
                 {
                     "sr_no": item_idx,
                     "id": item.id,
-                    "item_name": (item.stock_item or "").strip() or g_name,
+                    "item_name": item_name_clean,
                     "uom": uom_label,
                     "opening_quantity": opening_qty,
                     "inward_quantity": inward_qty,
                     "total_quantity": total_qty,
                     "issue_quantity": issue_qty,
                     "closing_quantity": closing_qty,
+                    "min_level": min_lvl,
+                    "max_level": max_lvl,
+                    "qty_to_buy": qty_to_buy,
                     "rate": effective_rate,
                     "closing_stock_amount": closing_amount,
                     "location": (item.location or "").strip() or "—",
@@ -257,17 +452,175 @@ def build_group_wise_stock_data(
     }
 
 
+@router.get("/reports/daily-wise-config")
+def get_daily_wise_config(
+    user: User = Depends(store_user),
+    db: Session = Depends(get_db),
+):
+    return _load_daily_config(db)
+
+
+@router.put("/reports/daily-wise-config")
+def update_daily_wise_config(
+    payload: DailyWiseConfigPayload,
+    user: User = Depends(store_admin),
+    db: Session = Depends(get_db),
+):
+    current_cfg = _load_daily_config(db)
+
+    if payload.selected_groups is not None:
+        cleaned_groups: dict[str, list[str]] = {}
+        for g_name, items in payload.selected_groups.items():
+            g_clean = str(g_name or "").strip()
+            if not g_clean or not isinstance(items, list):
+                continue
+            unique_items = []
+            seen = set()
+            for it in items:
+                it_clean = str(it or "").strip()
+                if it_clean and it_clean.lower() not in seen:
+                    seen.add(it_clean.lower())
+                    unique_items.append(it_clean)
+            if unique_items:
+                cleaned_groups[g_clean] = unique_items
+    else:
+        cleaned_groups = current_cfg.get("selected_groups") or {}
+
+    if payload.item_levels is not None:
+        cleaned_levels: dict[str, dict] = {}
+        for key, val in payload.item_levels.items():
+            k_clean = str(key or "").strip()
+            if not k_clean or not isinstance(val, dict):
+                continue
+            try:
+                mn = round(float(val.get("min_level") or 0), 4)
+            except Exception:
+                mn = 0.0
+            try:
+                mx = round(float(val.get("max_level") or 0), 4)
+            except Exception:
+                mx = 0.0
+            try:
+                qtb = round(float(val.get("qty_to_buy") or 0), 4)
+            except Exception:
+                qtb = 0.0
+            if mn > 0 or mx > 0 or qtb > 0:
+                cleaned_levels[k_clean] = {
+                    "min_level": max(0.0, mn),
+                    "max_level": max(0.0, mx),
+                    "qty_to_buy": max(0.0, qtb),
+                }
+    else:
+        cleaned_levels = current_cfg.get("item_levels") or {}
+
+    now_iso = datetime.utcnow().isoformat()
+    updater = getattr(user, "name", None) or getattr(user, "email", None) or "Admin"
+    config_str = json.dumps({"selected_groups": cleaned_groups, "item_levels": cleaned_levels})
+
+    existing = db.execute(text("SELECT id FROM store_daily_report_config WHERE id = 1")).fetchone()
+    if existing:
+        db.execute(
+            text(
+                "UPDATE store_daily_report_config SET config_json = :cfg, updated_by = :uby, updated_at = :uat WHERE id = 1"
+            ),
+            {"cfg": config_str, "uby": updater, "uat": now_iso},
+        )
+    else:
+        db.execute(
+            text(
+                "INSERT INTO store_daily_report_config (id, config_json, updated_by, updated_at) VALUES (1, :cfg, :uby, :uat)"
+            ),
+            {"cfg": config_str, "uby": updater, "uat": now_iso},
+        )
+    db.commit()
+    return {
+        "selected_groups": cleaned_groups,
+        "item_levels": cleaned_levels,
+        "updated_by": updater,
+        "updated_at": now_iso,
+    }
+
+
+@router.post("/reports/daily-wise-verify")
+def verify_daily_wise_report(
+    payload: DailyVerifyPayload,
+    user: User = Depends(store_user),
+    db: Session = Depends(get_db),
+):
+    r_date = _validate_report_date(payload.report_date)
+    _ensure_daily_verify_table(db)
+
+    sig = (
+        db.query(StoreReportSignatory)
+        .filter(
+            StoreReportSignatory.user_id == user.id,
+            StoreReportSignatory.is_active.is_(True),
+        )
+        .first()
+    )
+    if not sig:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not configured as an active signatory for this report.",
+        )
+
+    existing = db.execute(
+        text(
+            "SELECT id FROM store_daily_report_verification WHERE report_date = :rdate AND user_id = :uid"
+        ),
+        {"rdate": r_date, "uid": user.id},
+    ).fetchone()
+    if existing:
+        raise HTTPException(
+            status_code=409,
+            detail=f"You have already verified the Daily Wise Report for {r_date}.",
+        )
+
+    user_name = getattr(user, "name", None) or getattr(user, "email", None) or sig.employee_name or "User"
+    db.execute(
+        text(
+            """
+            INSERT INTO store_daily_report_verification (report_date, user_id, user_name, designation, verified_at)
+            VALUES (:rdate, :uid, :uname, :desig, :vat)
+            """
+        ),
+        {
+            "rdate": r_date,
+            "uid": user.id,
+            "uname": user_name,
+            "desig": sig.designation,
+            "vat": datetime.utcnow(),
+        },
+    )
+    db.commit()
+    return build_daily_verification_status(db, report_date=r_date, current_user=user)
+
+
 @router.get("/reports/group-wise-stock")
 def get_group_wise_stock_report(
     date_from: Optional[date] = Query(default=None),
     date_to: Optional[date] = Query(default=None),
     group: Optional[str] = Query(default=None),
+    daily_only: bool = Query(default=False),
     user: User = Depends(store_user),
     db: Session = Depends(get_db),
 ):
-    data = build_group_wise_stock_data(db, date_from=date_from, date_to=date_to, group_filter=group)
-    month_key = data["date_to"][:7]
-    data["verification"] = build_verification_status(db, month_key=month_key, current_user=user)
+    cfg = _load_daily_config(db) if daily_only else None
+    allowed = _daily_allowed_map(db) if daily_only else None
+    levels_map = (cfg.get("item_levels") or {}) if cfg else None
+    data = build_group_wise_stock_data(
+        db,
+        date_from=date_from,
+        date_to=date_to,
+        group_filter=group,
+        allowed_items_by_group=allowed,
+        item_levels_map=levels_map,
+    )
+    if daily_only:
+        data["verification"] = build_daily_verification_status(db, report_date=data["date_to"], current_user=user)
+    else:
+        month_key = data["date_to"][:7]
+        data["verification"] = build_verification_status(db, month_key=month_key, current_user=user)
     return data
 
 
@@ -325,7 +678,10 @@ def _append_signature_block_excel(ws, signatories: list[dict], max_col: int, sig
             ws.merge_cells(f"{start_letter}{img_row}:{end_letter}{img_row}")
             ws.merge_cells(f"{start_letter}{name_row}:{end_letter}{name_row}")
 
-        # Embed signature image ONLY if verified for this month
+        mid_col = (start_col + end_col) // 2
+        mid_letter = get_column_letter(mid_col)
+
+        # Embed signature image ONLY if verified for this period, centered over the designation
         if sig.get("is_verified") and sig.get("signature_url"):
             url = sig["signature_url"]
             if url not in sig_cache:
@@ -334,8 +690,8 @@ def _append_signature_block_excel(ws, signatories: list[dict], max_col: int, sig
             if loaded:
                 raw_bytes, w, h, fmt = loaded
                 try:
-                    xl_img = _RawImage(raw_bytes, img_format=fmt, src_w=w, src_h=h, display_width=130, display_height=42)
-                    xl_img.anchor = f"{start_letter}{img_row}"
+                    xl_img = _RawImage(raw_bytes, img_format=fmt, src_w=w, src_h=h, display_width=110, display_height=38)
+                    xl_img.anchor = f"{mid_letter}{img_row}"
                     ws.add_image(xl_img)
                 except Exception:
                     pass
@@ -413,13 +769,27 @@ def export_group_wise_stock_excel(
     date_from: Optional[date] = Query(default=None),
     date_to: Optional[date] = Query(default=None),
     group: Optional[str] = Query(default=None),
+    daily_only: bool = Query(default=False),
     user: User = Depends(store_user),
     db: Session = Depends(get_db),
 ):
-    data = build_group_wise_stock_data(db, date_from=date_from, date_to=date_to, group_filter=group)
+    cfg = _load_daily_config(db) if daily_only else None
+    allowed = _daily_allowed_map(db) if daily_only else None
+    levels_map = (cfg.get("item_levels") or {}) if cfg else None
+    data = build_group_wise_stock_data(
+        db,
+        date_from=date_from,
+        date_to=date_to,
+        group_filter=group,
+        allowed_items_by_group=allowed,
+        item_levels_map=levels_map,
+    )
     # Re-validate verification status fresh from DB at export time
-    month_key = data["date_to"][:7]
-    verification = build_verification_status(db, month_key=month_key, current_user=user)
+    if daily_only:
+        verification = build_daily_verification_status(db, report_date=data["date_to"], current_user=user)
+    else:
+        month_key = data["date_to"][:7]
+        verification = build_verification_status(db, month_key=month_key, current_user=user)
     signatories = verification.get("signatories") or []
     sig_cache: dict = {}
     wb = Workbook()
@@ -438,6 +808,134 @@ def export_group_wise_stock_excel(
     logo_bytes = _load_company_logo_bytes()
     date_label = f"Date: {data['date_from']} to {data['date_to']}"
     totals = data["overall_totals"]
+
+    # ── Daily Wise Report: Single Unified Sheet for All Selected Items ──
+    if daily_only:
+        dws = wb.active
+        dws.title = _safe_sheet_title("Daily Wise Report", used_titles)
+        dws.views.sheetView[0].showGridLines = True
+
+        _apply_sheet_header(
+            dws,
+            logo_bytes,
+            title="Daily Wise Stock Report",
+            date_label=date_label,
+            max_col=15,
+            title_font=title_font,
+            meta_font=meta_font,
+        )
+
+        daily_headers = [
+            "Sr. No.",
+            "Item Name",
+            "U/M",
+            "Opening Quantity",
+            "Inward Quantity",
+            "Total Quantity",
+            "Issue Quantity",
+            "Closing Quantity",
+            "Min Level",
+            "Max Level",
+            "Qty to Buy",
+            "Rate",
+            "Closing Stock Amount",
+            "Location",
+            "REQUIRED FOR",
+        ]
+        dws.append(daily_headers)
+        dhdr = dws.max_row
+        for col_idx in range(1, 16):
+            c = dws.cell(row=dhdr, column=col_idx)
+            c.fill = header_fill
+            c.font = header_font
+            c.border = border
+            c.alignment = Alignment(
+                horizontal="center" if col_idx in (1, 3) else ("right" if 4 <= col_idx <= 13 else "left"),
+                vertical="center",
+                wrap_text=True,
+            )
+
+        sr_counter = 0
+        for g in data["groups"]:
+            for it in g["items"]:
+                sr_counter += 1
+                dws.append([
+                    sr_counter,
+                    it["item_name"],
+                    it["uom"],
+                    it["opening_quantity"],
+                    it["inward_quantity"],
+                    it["total_quantity"],
+                    it["issue_quantity"],
+                    it["closing_quantity"],
+                    it.get("min_level", 0),
+                    it.get("max_level", 0),
+                    it.get("qty_to_buy", 0),
+                    it["rate"],
+                    it["closing_stock_amount"],
+                    it["location"],
+                    it["required_for"],
+                ])
+                r = dws.max_row
+                for col_idx in range(1, 16):
+                    c = dws.cell(row=r, column=col_idx)
+                    c.border = border
+                    if col_idx in (1, 3):
+                        c.alignment = Alignment(horizontal="center", vertical="center")
+                    elif 4 <= col_idx <= 11:
+                        c.number_format = qty_fmt
+                        c.alignment = Alignment(horizontal="right", vertical="center")
+                    elif col_idx in (12, 13):
+                        c.number_format = currency_fmt
+                        c.alignment = Alignment(horizontal="right", vertical="center")
+
+        if sr_counter == 0:
+            dws.append(["No items selected for Daily Wise Report."] + [""] * 14)
+            dws.merge_cells(start_row=dws.max_row, start_column=1, end_row=dws.max_row, end_column=15)
+            dws.cell(row=dws.max_row, column=1).alignment = Alignment(horizontal="center", vertical="center")
+        else:
+            dws.append([
+                "",
+                "Total Closing Stock Amount",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                "—",
+                totals["closing_value"],
+                "",
+                "",
+            ])
+            tr = dws.max_row
+            for col_idx in range(1, 16):
+                c = dws.cell(row=tr, column=col_idx)
+                c.fill = total_fill
+                c.font = bold_font
+                c.border = border
+                if col_idx == 13:
+                    c.number_format = currency_fmt
+                    c.alignment = Alignment(horizontal="right", vertical="center")
+                elif 3 <= col_idx <= 12:
+                    c.alignment = Alignment(horizontal="center", vertical="center")
+
+        _append_signature_block_excel(dws, signatories, max_col=15, sig_cache=sig_cache)
+        dws.page_setup.orientation = dws.ORIENTATION_LANDSCAPE
+        dws.page_setup.paperSize = dws.PAPERSIZE_A4
+        dws.sheet_properties.pageSetUpPr.fitToPage = True
+        dws.page_setup.fitToWidth = 1
+        dws.page_setup.fitToHeight = 0
+        dws.freeze_panes = f"A{dhdr + 1}"
+        daily_widths = [8, 28, 9, 13, 13, 13, 13, 13, 11, 11, 12, 12, 17, 15, 17]
+        for i, w in enumerate(daily_widths, start=1):
+            dws.column_dimensions[get_column_letter(i)].width = w
+
+        filename = f"daily-wise-report-{data['date_from']}-to-{data['date_to']}.xlsx"
+        return make_excel_response(wb, filename)
 
     # ── Sheet 1: Group Wise Summary ──
     ws = wb.active
