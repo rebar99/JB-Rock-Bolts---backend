@@ -128,6 +128,8 @@ class SaleCreate(BaseModel):
     gst_amount: float
     freight: float = 0
     freight_gst_type: Optional[str] = "Without GST"
+    discounting_charges: float = 0
+    discounting_gst_type: Optional[str] = "Without GST"
     grand_total: float
     payment_status: PaymentStatus = PaymentStatus.PENDING
     payment_note: Optional[str] = None
@@ -165,6 +167,8 @@ class SaleUpdate(BaseModel):
     gst_amount: Optional[float] = None
     freight: Optional[float] = None
     freight_gst_type: Optional[str] = None
+    discounting_charges: Optional[float] = None
+    discounting_gst_type: Optional[str] = None
     grand_total: Optional[float] = None
     updated_by: Optional[str] = None
 
@@ -178,6 +182,8 @@ class SaleOut(BaseModel):
     project: Optional[str] = None
     freight: float
     freight_gst_type: str = "Without GST"
+    discounting_charges: float = 0
+    discounting_gst_type: str = "Without GST"
     payment_status: PaymentStatus
     payment_note: Optional[str] = None
     created_at: UTCDatetime
@@ -228,14 +234,32 @@ class SaleOut(BaseModel):
 
     @computed_field
     @property
+    def effective_discounting_gst_rate(self) -> float:
+        if (self.discounting_gst_type or "").strip() != "With GST":
+            return 0.0
+        if self.items:
+            for item in self.items:
+                if (item.gst_rate or 0) > 0:
+                    return float(item.gst_rate)
+        return 18.0
+
+    @computed_field
+    @property
+    def discounting_gst_amount(self) -> float:
+        if (self.discounting_gst_type or "").strip() == "With GST" and (self.discounting_charges or 0) > 0:
+            return round((self.discounting_charges or 0) * self.effective_discounting_gst_rate / 100, 2)
+        return 0.0
+
+    @computed_field
+    @property
     def gst_amount(self) -> float:
         _, gst_amount = compute_sale_taxable_and_gst(self.items)
-        return round(gst_amount + self.freight_gst_amount, 2)
+        return round(gst_amount + self.freight_gst_amount + self.discounting_gst_amount, 2)
 
     @computed_field
     @property
     def grand_total(self) -> float:
-        return compute_sale_grand_total(self.subtotal, self.gst_amount, self.freight)
+        return compute_sale_grand_total(self.subtotal, self.gst_amount, self.freight, self.discounting_charges)
 
     @computed_field
     @property

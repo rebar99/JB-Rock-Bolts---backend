@@ -1034,6 +1034,8 @@ class Sale(Base):
     gst_amount = Column(Numeric(12, 2), nullable=False, default=0)
     freight = Column(Numeric(12, 2), nullable=False, default=0)
     freight_gst_type = Column(String(20), nullable=False, default="Without GST")
+    discounting_charges = Column(Numeric(12, 2), nullable=False, default=0, server_default="0")
+    discounting_gst_type = Column(String(20), nullable=False, default="Without GST", server_default="Without GST")
     grand_total = Column(Numeric(12, 2), nullable=False, default=0)
     
     payment_status = Column(

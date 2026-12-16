@@ -327,13 +327,9 @@ def compute_sale_taxable_and_gst(items) -> tuple:
     return round(taxable_amount, 2), round(gst_amount, 2)
 
 
-def compute_sale_grand_total(taxable_amount: float, gst_amount: float, freight: float) -> float:
-    """Grand Total = Subtotal (Taxable Amount) + GST + Freight — always, everywhere.
-    Takes the already-computed taxable amount and GST so every caller derives
-    Grand Total from the exact same numbers it displayed as Subtotal and GST,
-    instead of trusting a separately stored grand_total value.
-    """
-    return round(float(taxable_amount or 0) + float(gst_amount or 0) + float(freight or 0), 2)
+def compute_sale_grand_total(taxable_amount: float, gst_amount: float, freight: float, discounting_charges: float = 0) -> float:
+    """Grand Total = Subtotal (Taxable Amount) + GST + Freight + Discounting Charges — always, everywhere."""
+    return round(float(taxable_amount or 0) + float(gst_amount or 0) + float(freight or 0) + float(discounting_charges or 0), 2)
 
 
 def recalc_po_delivered_quantities(db: Session, po) -> None:

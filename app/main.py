@@ -996,6 +996,14 @@ async def lifespan(app: FastAPI):
                 conn.execute(text("ALTER TABLE store_purchase_items MODIFY COLUMN stock_item TEXT NULL"))
             except Exception:
                 pass
+            if inspect(conn).has_table("sales"):
+                sale_cols = {c["name"] for c in inspect(conn).get_columns("sales")}
+                if "discounting_charges" not in sale_cols:
+                    conn.execute(text("ALTER TABLE sales ADD COLUMN discounting_charges DECIMAL(12, 2) NOT NULL DEFAULT 0"))
+                    logger.info("[Migration] Added sales.discounting_charges")
+                if "discounting_gst_type" not in sale_cols:
+                    conn.execute(text("ALTER TABLE sales ADD COLUMN discounting_gst_type VARCHAR(20) NOT NULL DEFAULT 'Without GST'"))
+                    logger.info("[Migration] Added sales.discounting_gst_type")
     except Exception:
         logger.exception("Could not ensure store PO freight GST schema; API startup aborted.")
         raise
