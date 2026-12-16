@@ -89,7 +89,7 @@ class StorePurchaseItem(Base):
     vendor_name = Column(String(200), nullable=True)
     reference_no = Column(String(100), nullable=True)
     receipt_date = Column(Date, nullable=True)
-    stock_item = Column(String(150), nullable=True)
+    stock_item = Column(Text, nullable=True)
     uom = Column(String(50), nullable=False, default="Nos")
     location = Column(String(150), nullable=True)
     required_for = Column(String(200), nullable=True)
@@ -654,7 +654,7 @@ class ItemMasterSize(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     item_id = Column(Integer, ForeignKey("item_master.id"), nullable=False)
-    size = Column(String(500), nullable=False)
+    size = Column(Text, nullable=False)
     created_at = Column(DateTime, server_default=func.now())
     created_by = Column(String(100), nullable=True)
 
@@ -681,7 +681,7 @@ class StorePOItemMasterSize(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     item_id = Column(Integer, ForeignKey("store_po_item_master.id"), nullable=False)
-    size = Column(String(500), nullable=False)
+    size = Column(Text, nullable=False)
     uom = Column(String(50), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     created_by = Column(String(100), nullable=True)

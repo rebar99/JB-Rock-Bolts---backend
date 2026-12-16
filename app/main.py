@@ -991,6 +991,8 @@ async def lifespan(app: FastAPI):
             try:
                 conn.execute(text("ALTER TABLE store_purchase_orders MODIFY COLUMN item_name TEXT NOT NULL"))
                 conn.execute(text("ALTER TABLE store_purchase_order_lines MODIFY COLUMN item_description TEXT NOT NULL"))
+                conn.execute(text("ALTER TABLE store_po_item_master_sizes MODIFY COLUMN size TEXT NOT NULL"))
+                conn.execute(text("ALTER TABLE store_purchase_items MODIFY COLUMN stock_item TEXT NULL"))
             except Exception:
                 pass
     except Exception:
