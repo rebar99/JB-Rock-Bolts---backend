@@ -447,7 +447,7 @@ class StorePurchaseMaterialReceiptLine(Base):
     receipt_id = Column(Integer, ForeignKey("store_purchase_material_receipts.id"), nullable=False, index=True)
     line_number = Column(Integer, nullable=False)
     inventory_item_id = Column(Integer, nullable=True)
-    item_description = Column(String(500), nullable=False)
+    item_description = Column(Text, nullable=False)
     ordered_quantity = Column(Float, nullable=False, default=0)
     received_quantity = Column(Float, nullable=False, default=0)
     variance_quantity = Column(Float, nullable=True, default=None)

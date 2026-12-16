@@ -1859,7 +1859,7 @@ class OrderLinePayload(BaseModel):
 
 
 
-    item_description: str = Field(min_length=1, max_length=500)
+    item_description: str = Field(min_length=1, max_length=5000)
 
 
 
@@ -2143,7 +2143,7 @@ class OrderPayload(BaseModel):
 
 
 class MaterialReceiptLinePayload(BaseModel):
-    item_description: str = Field(min_length=1, max_length=500)
+    item_description: str = Field(min_length=1, max_length=5000)
     ordered_quantity: float = Field(ge=0)
     received_quantity: float = Field(ge=0)
     variance_quantity: Optional[float] = Field(default=None)
@@ -2229,7 +2229,7 @@ class MaterialReceiptPayload(BaseModel):
 
 class CashPurchaseLinePayload(BaseModel):
     inventory_item_id: Optional[int] = None
-    item_description: str = Field(min_length=1, max_length=500)
+    item_description: str = Field(min_length=1, max_length=5000)
     uom: str = Field(default="Nos", max_length=50)
     received_quantity: float = Field(gt=0)
     unit_rate: float = Field(ge=0)
