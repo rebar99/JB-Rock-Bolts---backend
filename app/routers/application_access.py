@@ -20,6 +20,10 @@ class AccessUpdate(BaseModel):
 class UserNameUpdate(BaseModel):
     name: str
 
+
+class HRDepartmentAccessUpdate(BaseModel):
+    hr_department_access: str
+
 def access_map(user: User) -> Dict[str, str]:
     # Super Admin always has admin access to all applications
     if user.is_super_admin:
@@ -33,9 +37,13 @@ def access_map(user: User) -> Dict[str, str]:
 def serialize_user(user: User) -> dict:
     is_super = bool(user.is_super_admin)
     access = access_map(user)
+    hr_dept_raw = (getattr(user, "hr_department_access", None) or "head_office").strip().lower()
+    if hr_dept_raw not in ("head_office", "site", "both"):
+        hr_dept_raw = "head_office"
     return {"id": user.id, "name": user.name, "email": user.email,
             "is_active": user.is_active, "is_super_admin": is_super,
             "is_admin": is_super or access["marketing"] == "admin",
+            "hr_department_access": "both" if is_super else hr_dept_raw,
             "application_access": access, "created_at": user.created_at}
 
 @router.get("/me")
@@ -112,6 +120,28 @@ def update_user_name(user_id: int, payload: UserNameUpdate, actor: User = Depend
     db.query(StorePurchaseOrderApproval).filter(StorePurchaseOrderApproval.next_approver_id == user.id).update(
         {"next_approver_name": new_name}, synchronize_session=False
     )
+    db.commit()
+    db.refresh(user)
+    return serialize_user(user)
+
+
+@router.put("/users/{user_id}/hr-department")
+def update_hr_department_access(
+    user_id: int,
+    payload: HRDepartmentAccessUpdate,
+    actor: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    val = (payload.hr_department_access or "").strip().lower()
+    if val not in ("head_office", "site", "both"):
+        raise HTTPException(
+            status_code=422,
+            detail="hr_department_access must be 'head_office', 'site', or 'both'.",
+        )
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    user.hr_department_access = "both" if user.is_super_admin else val
     db.commit()
     db.refresh(user)
     return serialize_user(user)

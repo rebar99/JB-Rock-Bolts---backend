@@ -1004,6 +1004,50 @@ async def lifespan(app: FastAPI):
                 if "discounting_gst_type" not in sale_cols:
                     conn.execute(text("ALTER TABLE sales ADD COLUMN discounting_gst_type VARCHAR(20) NOT NULL DEFAULT 'Without GST'"))
                     logger.info("[Migration] Added sales.discounting_gst_type")
+            # HR Department Separation migrations (Head Office vs Site Department)
+            try:
+                user_cols = {c["name"] for c in inspect(conn).get_columns("users")}
+                if "hr_department_access" not in user_cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN hr_department_access VARCHAR(30) NOT NULL DEFAULT 'head_office'"))
+                    logger.info("[Migration] Added users.hr_department_access")
+            except Exception as e:
+                logger.warning(f"[Migration] users.hr_department_access skipped: {e}")
+
+            for hr_tbl in ("hr_groups", "hr_locations", "hr_employees", "hr_attendance_close", "hr_salary_config"):
+                try:
+                    if inspect(conn).has_table(hr_tbl):
+                        t_cols = {c["name"] for c in inspect(conn).get_columns(hr_tbl)}
+                        if "hr_department" not in t_cols:
+                            conn.execute(text(f"ALTER TABLE {hr_tbl} ADD COLUMN hr_department VARCHAR(30) NOT NULL DEFAULT 'head_office'"))
+                            logger.info(f"[Migration] Added {hr_tbl}.hr_department")
+                except Exception as e:
+                    logger.warning(f"[Migration] {hr_tbl}.hr_department skipped: {e}")
+
+            # Update unique constraints on HR tables so Head Office and Site are independent
+            hr_constraint_migrations = [
+                ("hr_groups", ["name", "ix_hr_groups_name"], "uq_hr_group_name_dept", "(name, hr_department)"),
+                ("hr_locations", ["name", "ix_hr_locations_name"], "uq_hr_location_name_dept", "(name, hr_department)"),
+                ("hr_employees", ["employee_code", "ix_hr_employees_employee_code"], "uq_hr_employee_code_dept", "(employee_code, hr_department)"),
+                ("hr_attendance_close", ["uq_hr_attendance_close"], "uq_hr_attendance_close_dept", "(month, year, hr_department)"),
+                ("hr_salary_config", ["config_key"], "uq_hr_salary_config_dept", "(config_key, hr_department)"),
+            ]
+            for tbl_name, old_idxs, new_uq, cols_sql in hr_constraint_migrations:
+                try:
+                    if not inspect(conn).has_table(tbl_name):
+                        continue
+                    existing_idxs = {idx["name"] for idx in inspect(conn).get_indexes(tbl_name)}
+                    existing_uqs = {uq["name"] for uq in inspect(conn).get_unique_constraints(tbl_name)}
+                    for old_name in old_idxs:
+                        if old_name in existing_uqs or old_name in existing_idxs:
+                            try:
+                                conn.execute(text(f"ALTER TABLE {tbl_name} DROP INDEX {old_name}"))
+                            except Exception:
+                                pass
+                    if new_uq not in existing_uqs and new_uq not in existing_idxs:
+                        conn.execute(text(f"ALTER TABLE {tbl_name} ADD UNIQUE INDEX {new_uq} {cols_sql}"))
+                        logger.info(f"[Migration] Added {tbl_name}.{new_uq}")
+                except Exception as e:
+                    logger.warning(f"[Migration] {tbl_name} constraint migration skipped: {e}")
     except Exception:
         logger.exception("Could not ensure store PO freight GST schema; API startup aborted.")
         raise

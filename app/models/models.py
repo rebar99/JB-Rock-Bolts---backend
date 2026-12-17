@@ -37,6 +37,7 @@ class User(Base):
     # This is intentionally a system-wide capability only.  Application admin
     # rights live in application_access and must never be inferred globally.
     is_super_admin = Column(Boolean, default=False, nullable=False)
+    hr_department_access = Column(String(30), nullable=False, default="head_office", server_default="head_office")
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -1657,26 +1658,32 @@ class StoreVendor(Base):
 class HRGroup(Base):
     __tablename__ = "hr_groups"
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(150), unique=True, nullable=False, index=True)
+    name = Column(String(150), nullable=False, index=True)
+    hr_department = Column(String(30), nullable=False, default="head_office", server_default="head_office", index=True)
     created_by = Column(String(100), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    __table_args__ = (UniqueConstraint("name", "hr_department", name="uq_hr_group_name_dept"),)
 
 
 class HRLocation(Base):
     __tablename__ = "hr_locations"
     id = Column(Integer, primary_key=True, index=True)
-    name = Column(String(150), unique=True, nullable=False, index=True)
+    name = Column(String(150), nullable=False, index=True)
+    hr_department = Column(String(30), nullable=False, default="head_office", server_default="head_office", index=True)
     created_by = Column(String(100), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    __table_args__ = (UniqueConstraint("name", "hr_department", name="uq_hr_location_name_dept"),)
 
 
 class HREmployee(Base):
     __tablename__ = "hr_employees"
     id = Column(Integer, primary_key=True, index=True)
     display_order = Column(Integer, default=0, nullable=True, index=True)
-    employee_code = Column(String(20), unique=True, nullable=False, index=True)
+    employee_code = Column(String(20), nullable=False, index=True)
+    hr_department = Column(String(30), nullable=False, default="head_office", server_default="head_office", index=True)
+    __table_args__ = (UniqueConstraint("employee_code", "hr_department", name="uq_hr_employee_code_dept"),)
     group_name = Column(String(150), nullable=True, index=True)
     name = Column(String(150), nullable=False)
     designation = Column(String(100))
@@ -1743,13 +1750,14 @@ class HRAttendanceClose(Base):
     id = Column(Integer, primary_key=True)
     month = Column(Integer, nullable=False)
     year = Column(Integer, nullable=False)
+    hr_department = Column(String(30), nullable=False, default="head_office", server_default="head_office", index=True)
     is_closed = Column(Boolean, default=False)
     closed_by = Column(String(100))
     closed_at = Column(DateTime)
     reopened_by = Column(String(100))
     reopened_at = Column(DateTime)
     notes = Column(Text)
-    __table_args__ = (UniqueConstraint("month", "year", name="uq_hr_attendance_close"),)
+    __table_args__ = (UniqueConstraint("month", "year", "hr_department", name="uq_hr_attendance_close_dept"),)
 
 
 class HRAttendanceTrackedEmployee(Base):
@@ -1772,11 +1780,13 @@ class HRAttendanceTrackedEmployee(Base):
 class HRSalaryConfig(Base):
     __tablename__ = "hr_salary_config"
     id = Column(Integer, primary_key=True)
-    config_key = Column(String(50), unique=True, nullable=False)
+    config_key = Column(String(50), nullable=False)
+    hr_department = Column(String(30), nullable=False, default="head_office", server_default="head_office", index=True)
     config_value = Column(String(200))
     description = Column(String(300))
     updated_by = Column(String(100))
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+    __table_args__ = (UniqueConstraint("config_key", "hr_department", name="uq_hr_salary_config_dept"),)
 
 
 class HRSalary(Base):

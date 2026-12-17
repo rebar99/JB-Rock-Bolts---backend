@@ -31,7 +31,7 @@ from app.models.models import (
 )
 from app.services import hr_leave
 from app.routers.upload_helpers import make_excel_response, read_upload_bytes, save_upload_bytes, style_header_row
-from app.utils.auth import get_current_user, application_role
+from app.utils.auth import get_current_user, application_role, get_hr_department
 from app import notifications
 
 router = APIRouter(prefix="/api/hr", tags=["HR Department"])
@@ -57,34 +57,55 @@ DEFAULT_SALARY_CONFIG = [
 ]
 
 
-def _ensure_salary_config(db: Session):
+def _ensure_salary_config(db: Session, dept: str = "head_office"):
     for key, val, desc in DEFAULT_SALARY_CONFIG:
-        exists = db.query(HRSalaryConfig).filter(HRSalaryConfig.config_key == key).first()
+        exists = db.query(HRSalaryConfig).filter(
+            HRSalaryConfig.config_key == key,
+            HRSalaryConfig.hr_department == dept,
+        ).first()
         if not exists:
-            db.add(HRSalaryConfig(config_key=key, config_value=val, description=desc))
+            db.add(HRSalaryConfig(config_key=key, config_value=val, description=desc, hr_department=dept))
     db.commit()
 
 
-def _get_config(db: Session) -> dict:
-    _ensure_salary_config(db)
-    rows = db.query(HRSalaryConfig).all()
+def _get_config(db: Session, dept: str = "head_office") -> dict:
+    _ensure_salary_config(db, dept)
+    rows = db.query(HRSalaryConfig).filter(HRSalaryConfig.hr_department == dept).all()
     return {r.config_key: r.config_value for r in rows}
 
 
-def _next_employee_code(db: Session) -> str:
+def _get_dept_employee(db: Session, emp_id: int, dept: str) -> HREmployee:
+    emp = db.get(HREmployee, emp_id)
+    if not emp or (emp.hr_department or "head_office") != dept:
+        raise HTTPException(404, "Employee not found")
+    return emp
+
+
+def _get_dept_salary(db: Session, sal_id: int, dept: str) -> HRSalary:
+    s = db.get(HRSalary, sal_id)
+    if not s:
+        raise HTTPException(404, "Salary record not found")
+    emp = s.employee or db.get(HREmployee, s.employee_id)
+    if not emp or (emp.hr_department or "head_office") != dept:
+        raise HTTPException(404, "Salary record not found")
+    return s
+
+
+def _next_employee_code(db: Session, dept: str = "head_office") -> str:
     last = (
         db.query(HREmployee.employee_code)
+        .filter(HREmployee.hr_department == dept)
         .order_by(HREmployee.id.desc())
         .first()
     )
     if not last:
-        return "EMP-001"
+        return "EC-001"
     try:
         num = int(last[0].split("-")[-1])
-        return f"EMP-{num + 1:03d}"
+        return f"EC-{num + 1:03d}"
     except Exception:
-        count = db.query(func.count(HREmployee.id)).scalar() or 0
-        return f"EMP-{count + 1:03d}"
+        count = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department == dept).scalar() or 0
+        return f"EC-{count + 1:03d}"
 
 
 def _mask_aadhaar(val):
@@ -293,6 +314,7 @@ def hr_dashboard(
     year: Optional[int] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     today = date.today()
     sel_month = month or today.month
@@ -303,32 +325,45 @@ def hr_dashboard(
         "July", "August", "September", "October", "November", "December"
     ]
 
-    total_emp = db.query(func.count(HREmployee.id)).scalar() or 0
-    active_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.is_active == True).scalar() or 0
+    total_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department == dept).scalar() or 0
+    active_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department == dept, HREmployee.is_active == True).scalar() or 0
 
     PRESENT_STATUSES = ["P", "TR", "WO", "HOL", "CL"]
     LEAVE_STATUSES = ["A", "H", "HD", "HP", "L", "PL", "CCL", "UL"]
 
     # Today's live attendance
-    present_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
+    present_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
+        HREmployee, HRAttendance.employee_id == HREmployee.id
+    ).filter(
+        HREmployee.hr_department == dept,
         HRAttendance.attendance_date == today, HRAttendance.status.in_(PRESENT_STATUSES),
     ).scalar() or 0
 
-    leave_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
+    leave_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
+        HREmployee, HRAttendance.employee_id == HREmployee.id
+    ).filter(
+        HREmployee.hr_department == dept,
         HRAttendance.attendance_date == today, HRAttendance.status.in_(LEAVE_STATUSES),
     ).scalar() or 0
 
     # Selected month attendance close status
     att_close = db.query(HRAttendanceClose).filter(
+        HRAttendanceClose.hr_department == dept,
         HRAttendanceClose.month == sel_month, HRAttendanceClose.year == sel_year,
     ).first()
     is_attendance_closed = bool(att_close and att_close.is_closed)
 
-    employees_present_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
+    employees_present_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
+        HREmployee, HRAttendance.employee_id == HREmployee.id
+    ).filter(
+        HREmployee.hr_department == dept,
         HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(PRESENT_STATUSES),
     ).scalar() or 0
 
-    employees_on_leave_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).filter(
+    employees_on_leave_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
+        HREmployee, HRAttendance.employee_id == HREmployee.id
+    ).filter(
+        HREmployee.hr_department == dept,
         HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(LEAVE_STATUSES),
     ).scalar() or 0
 
@@ -336,14 +371,14 @@ def hr_dashboard(
     is_current_month_flag = (sel_month == today.month and sel_year == today.year)
     emp_map = {
         e.id: e
-        for e in db.query(HREmployee).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+        for e in db.query(HREmployee).filter(HREmployee.hr_department == dept).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
     }
 
     present_details = []
     leave_details = []
 
     if is_current_month_flag:
-        today_att = db.query(HRAttendance).filter(HRAttendance.attendance_date == today).all()
+        today_att = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(HREmployee.hr_department == dept, HRAttendance.attendance_date == today).all()
         for rec in today_att:
             e = emp_map.get(rec.employee_id)
             if not e:
@@ -362,7 +397,8 @@ def hr_dashboard(
             elif rec.status in LEAVE_STATUSES:
                 leave_details.append(item)
     else:
-        month_att = db.query(HRAttendance).filter(
+        month_att = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(
+            HREmployee.hr_department == dept,
             HRAttendance.month == sel_month,
             HRAttendance.year == sel_year,
             HRAttendance.status.in_(PRESENT_STATUSES + LEAVE_STATUSES),
@@ -422,7 +458,8 @@ def hr_dashboard(
                 })
 
     # Selected month salaries
-    month_salaries = db.query(HRSalary).filter(
+    month_salaries = db.query(HRSalary).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(
+        HREmployee.hr_department == dept,
         HRSalary.month == sel_month, HRSalary.year == sel_year,
     ).all()
 
@@ -431,7 +468,7 @@ def hr_dashboard(
     salary_pending = sum(float(s.net_salary or 0) for s in month_salaries if s.payment_status in ("Pending", "Approved"))
     salary_on_hold = sum(float(s.net_salary or 0) for s in month_salaries if s.payment_status == "On Hold")
 
-    paid_days_map = _build_salary_paid_days_map(month_salaries, db)
+    paid_days_map = _build_salary_paid_days_map(month_salaries, db, dept=dept)
     salaries_list = []
     for s in month_salaries:
         salaries_list.append({
@@ -453,10 +490,10 @@ def hr_dashboard(
 
     # Historical monthly summary (all months that have salary or attendance records)
     months_seen = set()
-    sal_months = db.query(HRSalary.year, HRSalary.month).distinct().all()
+    sal_months = db.query(HRSalary.year, HRSalary.month).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(HREmployee.hr_department == dept).distinct().all()
     for y, m in sal_months:
         months_seen.add((y, m))
-    att_months = db.query(HRAttendanceClose.year, HRAttendanceClose.month).distinct().all()
+    att_months = db.query(HRAttendanceClose.year, HRAttendanceClose.month).filter(HRAttendanceClose.hr_department == dept).distinct().all()
     for y, m in att_months:
         months_seen.add((y, m))
     months_seen.add((today.year, today.month))
@@ -464,8 +501,8 @@ def hr_dashboard(
     sorted_months = sorted(list(months_seen), key=lambda x: (x[0], x[1]), reverse=True)
     history_records = []
     for y, m in sorted_months:
-        m_sals = db.query(HRSalary).filter(HRSalary.month == m, HRSalary.year == y).all()
-        m_close = db.query(HRAttendanceClose).filter(HRAttendanceClose.month == m, HRAttendanceClose.year == y).first()
+        m_sals = db.query(HRSalary).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(HREmployee.hr_department == dept, HRSalary.month == m, HRSalary.year == y).all()
+        m_close = db.query(HRAttendanceClose).filter(HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == m, HRAttendanceClose.year == y).first()
         m_total = sum(float(s.net_salary or 0) for s in m_sals)
         m_paid = sum(float(s.net_salary or 0) for s in m_sals if s.payment_status == "Paid")
         m_pending = sum(float(s.net_salary or 0) for s in m_sals if s.payment_status in ("Pending", "Approved"))
@@ -490,7 +527,8 @@ def hr_dashboard(
     )
     hol_dates = {
         rec.attendance_date
-        for rec in db.query(HRAttendance.attendance_date).filter(
+        for rec in db.query(HRAttendance.attendance_date).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(
+            HREmployee.hr_department == dept,
             HRAttendance.month == sel_month,
             HRAttendance.year == sel_year,
             HRAttendance.status == "HOL",
@@ -549,11 +587,11 @@ def _require_hr_admin(current_user: User, db: Session):
 
 
 @router.get("/groups")
-def list_hr_groups(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    groups = db.query(HRGroup).order_by(HRGroup.name.asc()).all()
+def list_hr_groups(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    groups = db.query(HRGroup).filter(HRGroup.hr_department == dept).order_by(HRGroup.name.asc()).all()
     counts_rows = (
         db.query(func.lower(func.trim(HREmployee.group_name)), func.count(HREmployee.id))
-        .filter(HREmployee.group_name != None, HREmployee.group_name != "")
+        .filter(HREmployee.hr_department == dept, HREmployee.group_name != None, HREmployee.group_name != "")
         .group_by(func.lower(func.trim(HREmployee.group_name)))
         .all()
     )
@@ -575,15 +613,16 @@ def create_hr_group(
     payload: HRGroupPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "Group Name cannot be empty.")
-    existing = db.query(HRGroup).filter(func.lower(func.trim(HRGroup.name)) == name.lower()).first()
+    existing = db.query(HRGroup).filter(HRGroup.hr_department == dept, func.lower(func.trim(HRGroup.name)) == name.lower()).first()
     if existing:
         raise HTTPException(400, f"Group Name '{existing.name}' already exists.")
-    grp = HRGroup(name=name, created_by=current_user.name)
+    grp = HRGroup(name=name, created_by=current_user.name, hr_department=dept)
     db.add(grp)
     db.commit()
     db.refresh(grp)
@@ -610,17 +649,18 @@ def update_hr_group(
     payload: HRGroupPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     grp = db.get(HRGroup, group_id)
-    if not grp:
+    if not grp or (grp.hr_department or "head_office") != dept:
         raise HTTPException(404, "Group Name not found.")
     new_name = (payload.name or "").strip()
     if not new_name:
         raise HTTPException(400, "Group Name cannot be empty.")
     conflict = (
         db.query(HRGroup)
-        .filter(HRGroup.id != grp.id, func.lower(func.trim(HRGroup.name)) == new_name.lower())
+        .filter(HRGroup.hr_department == dept, HRGroup.id != grp.id, func.lower(func.trim(HRGroup.name)) == new_name.lower())
         .first()
     )
     if conflict:
@@ -630,6 +670,7 @@ def update_hr_group(
     grp.name = new_name
     if old_name != new_name:
         db.query(HREmployee).filter(
+            HREmployee.hr_department == dept,
             func.lower(func.trim(HREmployee.group_name)) == old_name.strip().lower()
         ).update({"group_name": new_name}, synchronize_session=False)
     db.commit()
@@ -650,7 +691,7 @@ def update_hr_group(
         pass
     emp_count = (
         db.query(func.count(HREmployee.id))
-        .filter(func.lower(func.trim(HREmployee.group_name)) == new_name.lower())
+        .filter(HREmployee.hr_department == dept, func.lower(func.trim(HREmployee.group_name)) == new_name.lower())
         .scalar()
         or 0
     )
@@ -663,13 +704,15 @@ def delete_hr_group(
     force: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     grp = db.get(HRGroup, group_id)
-    if not grp:
+    if not grp or (grp.hr_department or "head_office") != dept:
         raise HTTPException(404, "Group Name not found.")
     old_name = grp.name
     assigned_q = db.query(HREmployee).filter(
+        HREmployee.hr_department == dept,
         func.lower(func.trim(HREmployee.group_name)) == old_name.strip().lower()
     )
     assigned_count = assigned_q.count()
@@ -699,12 +742,12 @@ def delete_hr_group(
     return {"success": True, "deleted": old_name, "unassigned_count": assigned_count}
 
 
-def _seed_hr_locations_if_empty(db: Session):
-    existing_count = db.query(func.count(HRLocation.id)).scalar() or 0
+def _seed_hr_locations_if_empty(db: Session, dept: str = "head_office"):
+    existing_count = db.query(func.count(HRLocation.id)).filter(HRLocation.hr_department == dept).scalar() or 0
     if existing_count == 0:
         emp_locs = (
             db.query(HREmployee.location)
-            .filter(HREmployee.location != None, HREmployee.location != "")
+            .filter(HREmployee.hr_department == dept, HREmployee.location != None, HREmployee.location != "")
             .distinct()
             .all()
         )
@@ -713,18 +756,18 @@ def _seed_hr_locations_if_empty(db: Session):
             clean = (loc_val or "").strip()
             if clean and clean.lower() not in seen:
                 seen.add(clean.lower())
-                db.add(HRLocation(name=clean, created_by="System"))
+                db.add(HRLocation(name=clean, created_by="System", hr_department=dept))
         if seen:
             db.commit()
 
 
 @router.get("/locations")
-def list_hr_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    _seed_hr_locations_if_empty(db)
-    locs = db.query(HRLocation).order_by(HRLocation.name.asc()).all()
+def list_hr_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    _seed_hr_locations_if_empty(db, dept)
+    locs = db.query(HRLocation).filter(HRLocation.hr_department == dept).order_by(HRLocation.name.asc()).all()
     counts_rows = (
         db.query(func.lower(func.trim(HREmployee.location)), func.count(HREmployee.id))
-        .filter(HREmployee.location != None, HREmployee.location != "")
+        .filter(HREmployee.hr_department == dept, HREmployee.location != None, HREmployee.location != "")
         .group_by(func.lower(func.trim(HREmployee.location)))
         .all()
     )
@@ -746,15 +789,16 @@ def create_hr_location(
     payload: HRLocationPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "Location cannot be empty.")
-    existing = db.query(HRLocation).filter(func.lower(func.trim(HRLocation.name)) == name.lower()).first()
+    existing = db.query(HRLocation).filter(HRLocation.hr_department == dept, func.lower(func.trim(HRLocation.name)) == name.lower()).first()
     if existing:
         raise HTTPException(400, f"Location '{existing.name}' already exists.")
-    loc = HRLocation(name=name, created_by=current_user.name)
+    loc = HRLocation(name=name, created_by=current_user.name, hr_department=dept)
     db.add(loc)
     db.commit()
     db.refresh(loc)
@@ -781,17 +825,18 @@ def update_hr_location(
     payload: HRLocationPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     loc = db.get(HRLocation, location_id)
-    if not loc:
+    if not loc or (loc.hr_department or "head_office") != dept:
         raise HTTPException(404, "Location not found.")
     new_name = (payload.name or "").strip()
     if not new_name:
         raise HTTPException(400, "Location cannot be empty.")
     conflict = (
         db.query(HRLocation)
-        .filter(HRLocation.id != loc.id, func.lower(func.trim(HRLocation.name)) == new_name.lower())
+        .filter(HRLocation.hr_department == dept, HRLocation.id != loc.id, func.lower(func.trim(HRLocation.name)) == new_name.lower())
         .first()
     )
     if conflict:
@@ -801,6 +846,7 @@ def update_hr_location(
     loc.name = new_name
     if old_name != new_name:
         db.query(HREmployee).filter(
+            HREmployee.hr_department == dept,
             func.lower(func.trim(HREmployee.location)) == old_name.strip().lower()
         ).update({"location": new_name}, synchronize_session=False)
     db.commit()
@@ -821,7 +867,7 @@ def update_hr_location(
         pass
     emp_count = (
         db.query(func.count(HREmployee.id))
-        .filter(func.lower(func.trim(HREmployee.location)) == new_name.lower())
+        .filter(HREmployee.hr_department == dept, func.lower(func.trim(HREmployee.location)) == new_name.lower())
         .scalar()
         or 0
     )
@@ -834,13 +880,15 @@ def delete_hr_location(
     force: bool = Query(False),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     loc = db.get(HRLocation, location_id)
-    if not loc:
+    if not loc or (loc.hr_department or "head_office") != dept:
         raise HTTPException(404, "Location not found.")
     old_name = loc.name
     assigned_q = db.query(HREmployee).filter(
+        HREmployee.hr_department == dept,
         func.lower(func.trim(HREmployee.location)) == old_name.strip().lower()
     )
     assigned_count = assigned_q.count()
@@ -871,16 +919,16 @@ def delete_hr_location(
 
 
 @router.get("/employees/meta/designations")
-def get_designations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    rows = db.query(HREmployee.designation).filter(HREmployee.designation != None).distinct().all()
+def get_designations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    rows = db.query(HREmployee.designation).filter(HREmployee.hr_department == dept, HREmployee.designation != None).distinct().all()
     return sorted([r[0] for r in rows if r[0]])
 
 
 @router.get("/employees/meta/locations")
-def get_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    _seed_hr_locations_if_empty(db)
-    loc_rows = db.query(HRLocation.name).all()
-    emp_rows = db.query(HREmployee.location).filter(HREmployee.location != None).distinct().all()
+def get_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    _seed_hr_locations_if_empty(db, dept)
+    loc_rows = db.query(HRLocation.name).filter(HRLocation.hr_department == dept).all()
+    emp_rows = db.query(HREmployee.location).filter(HREmployee.hr_department == dept, HREmployee.location != None).distinct().all()
     names = {r[0].strip() for r in loc_rows if r[0] and r[0].strip()}
     for (r,) in emp_rows:
         if r and r.strip():
@@ -889,8 +937,8 @@ def get_locations(db: Session = Depends(get_db), current_user: User = Depends(ge
 
 
 @router.get("/employees/meta/next-code")
-def get_next_employee_code(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    return {"next_code": _next_employee_code(db)}
+def get_next_employee_code(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    return {"next_code": _next_employee_code(db, dept)}
 
 
 @router.get("/employees")
@@ -902,8 +950,9 @@ def list_employees(
     search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    q = db.query(HREmployee)
+    q = db.query(HREmployee).filter(HREmployee.hr_department == dept)
     if is_active is not None:
         q = q.filter(HREmployee.is_active == is_active)
     if designation:
@@ -928,11 +977,12 @@ def reorder_employees(
     payload: EmployeeReorderPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     if not payload.employee_ids:
         raise HTTPException(400, "employee_ids list cannot be empty")
     for order_idx, emp_id in enumerate(payload.employee_ids, start=1):
-        db.query(HREmployee).filter(HREmployee.id == emp_id).update({"display_order": order_idx})
+        db.query(HREmployee).filter(HREmployee.id == emp_id, HREmployee.hr_department == dept).update({"display_order": order_idx})
     db.commit()
 
     try:
@@ -959,16 +1009,17 @@ def create_employee(
     payload: EmployeeCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     req_code = (payload.employee_code or "").strip().upper()
-    code = req_code if req_code else _next_employee_code(db)
-    existing = db.query(HREmployee).filter(HREmployee.employee_code == code).first()
+    code = req_code if req_code else _next_employee_code(db, dept)
+    existing = db.query(HREmployee).filter(HREmployee.employee_code == code, HREmployee.hr_department == dept).first()
     if existing:
         raise HTTPException(400, f"Employee code '{code}' already exists. Please choose a unique code.")
     grp_val = (payload.group_name or "").strip()
     if not grp_val:
         raise HTTPException(400, "Group Name is mandatory. Please select a Group Name.")
-    grp_obj = db.query(HRGroup).filter(func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
+    grp_obj = db.query(HRGroup).filter(HRGroup.hr_department == dept, func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
     if not grp_obj:
         raise HTTPException(400, f"Selected Group Name '{grp_val}' does not exist. Please ask Admin to create it first.")
     data = payload.model_dump(exclude_unset=True)
@@ -979,8 +1030,8 @@ def create_employee(
             raise HTTPException(400, "Mobile number exactly 10 digits hona chahiye.")
         data["mobile"] = mob
     data["employee_code"] = code
-    max_order = db.query(func.max(HREmployee.display_order)).scalar() or 0
-    emp = HREmployee(created_by=current_user.name, display_order=max_order + 1, **data)
+    max_order = db.query(func.max(HREmployee.display_order)).filter(HREmployee.hr_department == dept).scalar() or 0
+    emp = HREmployee(created_by=current_user.name, display_order=max_order + 1, hr_department=dept, **data)
     db.add(emp)
     db.commit()
     db.refresh(emp)
@@ -1006,10 +1057,8 @@ def create_employee(
 
 
 @router.get("/employees/{emp_id}")
-def get_employee(emp_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    emp = db.get(HREmployee, emp_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+def get_employee(emp_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    emp = _get_dept_employee(db, emp_id, dept)
     data = _employee_to_dict(emp, detail=True)
     logs = (
         db.query(SystemLog)
@@ -1043,15 +1092,14 @@ def update_employee(
     payload: EmployeeUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    emp = db.get(HREmployee, emp_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, emp_id, dept)
     data = payload.model_dump(exclude_unset=True)
     if "employee_code" in data and data["employee_code"]:
         req_code = data["employee_code"].strip().upper()
         if req_code != emp.employee_code:
-            existing = db.query(HREmployee).filter(HREmployee.employee_code == req_code, HREmployee.id != emp.id).first()
+            existing = db.query(HREmployee).filter(HREmployee.employee_code == req_code, HREmployee.hr_department == dept, HREmployee.id != emp.id).first()
             if existing:
                 raise HTTPException(400, f"Employee code '{req_code}' already exists. Please choose a unique code.")
             data["employee_code"] = req_code
@@ -1065,7 +1113,7 @@ def update_employee(
         grp_val = (data["group_name"] or "").strip()
         if not grp_val:
             raise HTTPException(400, "Group Name is mandatory. Please select a Group Name.")
-        grp_obj = db.query(HRGroup).filter(func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
+        grp_obj = db.query(HRGroup).filter(HRGroup.hr_department == dept, func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
         if not grp_obj:
             raise HTTPException(400, f"Selected Group Name '{grp_val}' does not exist.")
         data["group_name"] = grp_obj.name
@@ -1149,10 +1197,9 @@ def toggle_employee_status(
     payload: Optional[ToggleStatusRequest] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    emp = db.get(HREmployee, emp_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, emp_id, dept)
     emp.is_active = not emp.is_active
     if not emp.is_active:
         emp.inactive_date = (payload.inactive_date if (payload and payload.inactive_date) else date.today())
@@ -1188,10 +1235,9 @@ def delete_employee(
     emp_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    emp = db.get(HREmployee, emp_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, emp_id, dept)
 
     # Delete related salary audits and salaries
     salaries = db.query(HRSalary).filter(HRSalary.employee_id == emp_id).all()
@@ -1239,13 +1285,12 @@ async def upload_employee_doc(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     valid_types = {"aadhaar", "pan", "bank", "profile", "qualification"}
     if doc_type not in valid_types:
         raise HTTPException(400, f"doc_type must be one of: {valid_types}")
-    emp = db.get(HREmployee, emp_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, emp_id, dept)
     content = await read_upload_bytes(file)
     url = save_upload_bytes(content, file.filename or "file", subfolder="hr")
     field_map = {
@@ -1275,9 +1320,10 @@ def get_monthly_attendance(
     search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     days_in_month = calendar.monthrange(year, month)[1]
-    q = db.query(HREmployee)
+    q = db.query(HREmployee).filter(HREmployee.hr_department == dept)
     if location:
         q = q.filter(HREmployee.location.ilike(f"%{location}%"))
     if designation:
@@ -1288,8 +1334,8 @@ def get_monthly_attendance(
         q = q.filter(HREmployee.name.ilike(f"%{search}%") | HREmployee.employee_code.ilike(f"%{search}%"))
     employees = q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
 
-    att_records = db.query(HRAttendance).filter(
-        HRAttendance.month == month, HRAttendance.year == year,
+    att_records = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(
+        HREmployee.hr_department == dept, HRAttendance.month == month, HRAttendance.year == year,
     ).all()
     att_map: dict = {}
     ot_map: dict = {}   # employee_id → {day → ot_hours}
@@ -1305,7 +1351,7 @@ def get_monthly_attendance(
             }
 
     close_rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.month == month, HRAttendanceClose.year == year,
+        HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
     ).first()
     is_closed = close_rec.is_closed if close_rec else False
 
@@ -1378,9 +1424,11 @@ def mark_attendance(
     payload: AttendanceMark,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     if payload.attendance_date > date.today():
         raise HTTPException(400, "Attendance cannot be marked for future dates. Only up to today is allowed.")
+    _get_dept_employee(db, payload.employee_id, dept)
     if payload.status in ("CLEAR", "", "NONE"):
         existing = db.query(HRAttendance).filter(
             HRAttendance.employee_id == payload.employee_id,
@@ -1406,14 +1454,13 @@ def mark_attendance(
     if payload.status not in VALID_STATUSES:
         raise HTTPException(400, f"Invalid status. Use: {sorted(VALID_STATUSES)}")
     close_rec = db.query(HRAttendanceClose).filter(
+        HRAttendanceClose.hr_department == dept,
         HRAttendanceClose.month == payload.attendance_date.month,
         HRAttendanceClose.year == payload.attendance_date.year,
     ).first()
     if close_rec and close_rec.is_closed:
         raise HTTPException(403, "Attendance for this month is locked. Please reopen attendance to make changes.")
-    emp = db.get(HREmployee, payload.employee_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, payload.employee_id, dept)
     if not emp.is_active:
         raise HTTPException(400, f"Cannot mark attendance: {emp.name} is Inactive.")
     if emp.date_of_joining and payload.attendance_date < emp.date_of_joining:
@@ -1515,10 +1562,11 @@ def bulk_mark_attendance(
     payload: BulkAttendanceMark,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     active_emp_doj = {
         e.id: e.date_of_joining
-        for e in db.query(HREmployee.id, HREmployee.date_of_joining).filter(HREmployee.is_active == True).all()
+        for e in db.query(HREmployee.id, HREmployee.date_of_joining).filter(HREmployee.hr_department == dept, HREmployee.is_active == True).all()
     }
     valid_records = []
     for rec in payload.records:
@@ -1605,9 +1653,10 @@ def attendance_close_status(
     year: int = Query(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.month == month, HRAttendanceClose.year == year,
+        HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
     ).first()
     if not rec:
         return {"month": month, "year": year, "is_closed": False}
@@ -1627,14 +1676,15 @@ def close_attendance(
     payload: AttendanceCloseRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.month == payload.month, HRAttendanceClose.year == payload.year,
+        HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == payload.month, HRAttendanceClose.year == payload.year,
     ).first()
     if rec and rec.is_closed:
         raise HTTPException(400, "Attendance already closed for this month.")
     if not rec:
-        rec = HRAttendanceClose(month=payload.month, year=payload.year)
+        rec = HRAttendanceClose(month=payload.month, year=payload.year, hr_department=dept)
         db.add(rec)
     rec.is_closed = True
     rec.closed_by = current_user.name
@@ -1670,9 +1720,10 @@ def reopen_attendance(
     payload: AttendanceCloseRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.month == payload.month, HRAttendanceClose.year == payload.year,
+        HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == payload.month, HRAttendanceClose.year == payload.year,
     ).first()
     if not rec or not rec.is_closed:
         raise HTTPException(400, "Attendance is not closed for this month.")
@@ -1721,6 +1772,7 @@ def mark_ot(
     payload: OTMarkRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Save/update overtime hours for a specific employee & date.
     Does NOT change the existing attendance status (P/A/TR etc.).
@@ -1732,9 +1784,7 @@ def mark_ot(
     if payload.ot_hours < 0:
         raise HTTPException(400, "OT hours negative nahi ho sakti.")
 
-    emp = db.get(HREmployee, payload.employee_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, payload.employee_id, dept)
     if not emp.is_active:
         raise HTTPException(400, f"Cannot mark OT: {emp.name} is Inactive.")
     if emp.date_of_joining and payload.attendance_date < emp.date_of_joining:
@@ -1745,6 +1795,7 @@ def mark_ot(
 
     # Check if month is locked
     close_rec = db.query(HRAttendanceClose).filter(
+        HRAttendanceClose.hr_department == dept,
         HRAttendanceClose.month == payload.attendance_date.month,
         HRAttendanceClose.year == payload.attendance_date.year,
     ).first()
@@ -1809,8 +1860,10 @@ def clear_ot(
     attendance_date: date = Query(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Clear OT hours for a specific employee & date."""
+    _get_dept_employee(db, employee_id, dept)
     existing = db.query(HRAttendance).filter(
         HRAttendance.employee_id == employee_id,
         HRAttendance.attendance_date == attendance_date,
@@ -1839,6 +1892,7 @@ def _build_performance_report(
     sunday_working_only: bool = False,
     full_attendance_only: bool = False,
     search: Optional[str] = None,
+    dept: str = "head_office",
 ) -> dict:
     """Compute monthly attendance performance & Sunday working metrics for selected employees only."""
     if not 1 <= month <= 12:
@@ -1847,7 +1901,10 @@ def _build_performance_report(
 
     tracked_ids = {
         row[0]
-        for row in db.query(HRAttendanceTrackedEmployee.employee_id).all()
+        for row in db.query(HRAttendanceTrackedEmployee.employee_id)
+        .join(HREmployee, HRAttendanceTrackedEmployee.employee_id == HREmployee.id)
+        .filter(HREmployee.hr_department == dept)
+        .all()
     }
 
     if not tracked_ids:
@@ -1878,7 +1935,7 @@ def _build_performance_report(
 
     selected_employees = (
         db.query(HREmployee)
-        .filter(HREmployee.id.in_(tracked_ids))
+        .filter(HREmployee.hr_department == dept, HREmployee.id.in_(tracked_ids))
         .order_by(HREmployee.display_order.asc(), HREmployee.id.asc())
         .all()
     )
@@ -2081,12 +2138,16 @@ def _build_performance_report(
 def get_performance_employee_selection(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Return all employees with their saved selection state for Performance & Sunday Working tracking."""
-    employees = db.query(HREmployee).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    employees = db.query(HREmployee).filter(HREmployee.hr_department == dept).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
     tracked_ids = {
         row[0]
-        for row in db.query(HRAttendanceTrackedEmployee.employee_id).all()
+        for row in db.query(HRAttendanceTrackedEmployee.employee_id)
+        .join(HREmployee, HRAttendanceTrackedEmployee.employee_id == HREmployee.id)
+        .filter(HREmployee.hr_department == dept)
+        .all()
     }
     return {
         "selected_ids": [e.id for e in employees if e.id in tracked_ids],
@@ -2111,6 +2172,7 @@ def update_performance_employee_selection(
     payload: PerformanceSelectionUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Persist checkbox selection of employees for Performance & Sunday Working tracking."""
     requested_ids = set(payload.employee_ids or [])
@@ -2118,10 +2180,15 @@ def update_performance_employee_selection(
     if requested_ids:
         valid_ids = {
             row[0]
-            for row in db.query(HREmployee.id).filter(HREmployee.id.in_(requested_ids)).all()
+            for row in db.query(HREmployee.id).filter(HREmployee.hr_department == dept, HREmployee.id.in_(requested_ids)).all()
         }
 
-    existing_rows = db.query(HRAttendanceTrackedEmployee).all()
+    existing_rows = (
+        db.query(HRAttendanceTrackedEmployee)
+        .join(HREmployee, HRAttendanceTrackedEmployee.employee_id == HREmployee.id)
+        .filter(HREmployee.hr_department == dept)
+        .all()
+    )
     existing_ids = {r.employee_id for r in existing_rows}
 
     to_remove = existing_ids - valid_ids
@@ -2178,6 +2245,7 @@ def get_attendance_performance_report(
     search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Fetch Attendance Performance & Sunday Working report for selected employees only."""
     return _build_performance_report(
@@ -2188,6 +2256,7 @@ def get_attendance_performance_report(
         sunday_working_only=sunday_working_only,
         full_attendance_only=full_attendance_only,
         search=search,
+        dept=dept,
     )
 
 
@@ -2201,6 +2270,7 @@ def export_attendance_performance_excel(
     search: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Export Attendance Performance & Sunday Working report (selected employees only) to Excel (.xlsx)."""
     from openpyxl import Workbook
@@ -2215,6 +2285,7 @@ def export_attendance_performance_excel(
         sunday_working_only=sunday_working_only,
         full_attendance_only=full_attendance_only,
         search=search,
+        dept=dept,
     )
 
     MONTH_NAMES = [
@@ -2330,8 +2401,8 @@ def export_attendance_performance_excel(
 
 
 @router.get("/salary/config")
-def get_salary_config(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    return _get_config(db)
+def get_salary_config(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    return _get_config(db, dept)
 
 
 @router.put("/salary/config")
@@ -2339,14 +2410,15 @@ def update_salary_config(
     payload: SalaryConfigUpdate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     for key, value in payload.configs.items():
-        row = db.query(HRSalaryConfig).filter(HRSalaryConfig.config_key == key).first()
+        row = db.query(HRSalaryConfig).filter(HRSalaryConfig.config_key == key, HRSalaryConfig.hr_department == dept).first()
         if row:
             row.config_value = str(value)
             row.updated_by = current_user.name
         else:
-            db.add(HRSalaryConfig(config_key=key, config_value=str(value), updated_by=current_user.name))
+            db.add(HRSalaryConfig(config_key=key, config_value=str(value), updated_by=current_user.name, hr_department=dept))
     db.commit()
 
     # ── Activity log ──────────────────────────────────────────────────────
@@ -2368,7 +2440,7 @@ def update_salary_config(
     except Exception:
         pass
 
-    return _get_config(db)
+    return _get_config(db, dept)
 
 
 # ─────────────────────────────────────────────
@@ -2419,12 +2491,12 @@ def _summarize_attendance_records(att_records, half_day_factor: float = 0.5) -> 
     }
 
 
-def _build_salary_paid_days_map(salaries: List[HRSalary], db: Session, half_day_factor: Optional[float] = None) -> dict:
+def _build_salary_paid_days_map(salaries: List[HRSalary], db: Session, half_day_factor: Optional[float] = None, dept: str = "head_office") -> dict:
     """Batch-resolve total paid days (P + TR + PL + HD + WO + HOL + H*factor) per salary ID."""
     if not salaries:
         return {}
     if half_day_factor is None:
-        cfg = _get_config(db)
+        cfg = _get_config(db, dept)
         half_day_factor = float(cfg.get("half_day_factor", 0.5))
     emp_ids = {s.employee_id for s in salaries}
     months = {s.month for s in salaries}
@@ -2798,14 +2870,13 @@ def preview_salary(
     payload: SalaryPreviewRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """
     Calculate salary for preview without saving. Works even if attendance is not closed.
     Returns full calculation breakdown + employee info + attendance summary.
     """
-    emp = db.get(HREmployee, payload.employee_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, payload.employee_id, dept)
 
     import calendar as cal_module
     days_in_month = cal_module.monthrange(payload.year, payload.month)[1]
@@ -2835,7 +2906,7 @@ def preview_salary(
     wo = sum(1 for a in att_records if a.status == "WO")
     hd = sum(1 for a in att_records if a.status in ("HOL",))
 
-    cfg = _get_config(db)
+    cfg = _get_config(db, dept)
     overrides = {
         "overtime_amount": payload.overtime_amount,
         "allowances": payload.allowances,
@@ -2902,6 +2973,7 @@ def preview_salary(
                 calc["net_salary"] = float(existing_salary.net_salary or 0)
 
     close_rec = db.query(HRAttendanceClose).filter(
+        HRAttendanceClose.hr_department == dept,
         HRAttendanceClose.month == payload.month,
         HRAttendanceClose.year == payload.year,
     ).first()
@@ -2957,10 +3029,9 @@ def generate_salary(
     payload: SalaryGenerateRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    emp = db.get(HREmployee, payload.employee_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, payload.employee_id, dept)
     if not emp.is_active:
         raise HTTPException(400, "Cannot generate salary for inactive employee.")
 
@@ -2972,7 +3043,7 @@ def generate_salary(
     if existing:
         raise HTTPException(400, f"Salary already generated for {emp.name} ({payload.month}/{payload.year}).")
 
-    cfg = _get_config(db)
+    cfg = _get_config(db, dept)
     overrides = {
         "overtime_amount": payload.overtime_amount,
         "allowances": payload.allowances,
@@ -3033,8 +3104,9 @@ def list_salaries(
     employee_id: Optional[int] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    q = db.query(HRSalary).join(HREmployee)
+    q = db.query(HRSalary).join(HREmployee).filter(HREmployee.hr_department == dept)
     if month:
         q = q.filter(HRSalary.month == month)
     if year:
@@ -3046,7 +3118,7 @@ def list_salaries(
     if employee_id:
         q = q.filter(HRSalary.employee_id == employee_id)
     salaries = q.order_by(HRSalary.year.desc(), HRSalary.month.desc(), HREmployee.display_order.asc(), HREmployee.id.asc()).all()
-    paid_days_map = _build_salary_paid_days_map(salaries, db)
+    paid_days_map = _build_salary_paid_days_map(salaries, db, dept=dept)
     return [_salary_to_dict(s, total_paid_days=paid_days_map.get(s.id)) for s in salaries]
 
 
@@ -3059,11 +3131,12 @@ def export_salary_excel(
     mode: str = Query("proper"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
-    q = db.query(HRSalary).join(HREmployee).filter(HRSalary.month == month, HRSalary.year == year)
+    q = db.query(HRSalary).join(HREmployee).filter(HREmployee.hr_department == dept, HRSalary.month == month, HRSalary.year == year)
     if status:
         q = q.filter(HRSalary.payment_status == status)
     if group_name:
@@ -3073,7 +3146,7 @@ def export_salary_excel(
     if not salaries:
         raise HTTPException(404, "No salary records found to export.")
 
-    paid_days_map = _build_salary_paid_days_map(salaries, db)
+    paid_days_map = _build_salary_paid_days_map(salaries, db, dept=dept)
     rows_data = [_salary_to_dict(s, total_paid_days=paid_days_map.get(s.id)) for s in salaries]
 
     headers = [
@@ -3231,10 +3304,8 @@ def export_salary_excel(
 
 
 @router.get("/salary/{sal_id}")
-def get_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+def get_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    s = _get_dept_salary(db, sal_id, dept)
     result = _salary_to_dict(s, db=db)
     result["audit_logs"] = [
         {"action": a.action, "old_status": a.old_status, "new_status": a.new_status,
@@ -3252,10 +3323,9 @@ def update_salary(
     payload: SalaryUpdateRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+    s = _get_dept_salary(db, sal_id, dept)
     if s.payment_status == "Paid":
         raise HTTPException(400, "Cannot edit a paid salary record.")
     for k, v in payload.model_dump(exclude_unset=True).items():
@@ -3349,11 +3419,14 @@ def recalculate_month_salaries(
     payload: SalaryMonthRecalcRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Recalculate all non-Paid salary records in the given month/year from latest attendance and formula."""
     salaries = (
         db.query(HRSalary)
+        .join(HREmployee, HRSalary.employee_id == HREmployee.id)
         .filter(
+            HREmployee.hr_department == dept,
             HRSalary.month == payload.month,
             HRSalary.year == payload.year,
             HRSalary.payment_status != "Paid",
@@ -3362,7 +3435,7 @@ def recalculate_month_salaries(
     )
     if not salaries:
         return {"recalculated_count": 0, "message": "No unpaid salary records found for this month."}
-    cfg = _get_config(db)
+    cfg = _get_config(db, dept)
     updated_count = 0
     for s in salaries:
         emp = s.employee or db.get(HREmployee, s.employee_id)
@@ -3379,18 +3452,17 @@ def recalculate_salary(
     sal_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Recalculate an existing (non-Paid) salary record from latest attendance and employee salary."""
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+    s = _get_dept_salary(db, sal_id, dept)
     if s.payment_status == "Paid":
         raise HTTPException(400, "Cannot recalculate a paid salary record.")
     emp = s.employee or db.get(HREmployee, s.employee_id)
     if not emp:
         raise HTTPException(404, "Employee not found")
 
-    cfg = _get_config(db)
+    cfg = _get_config(db, dept)
     info = _apply_salary_recalculation(s, emp, cfg, db, current_user.name)
     calc = info["calc"]
     old_basic = info["old_basic"]
@@ -3421,10 +3493,8 @@ def recalculate_salary(
 
 
 @router.post("/salary/{sal_id}/approve")
-def approve_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+def approve_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    s = _get_dept_salary(db, sal_id, dept)
     old = s.payment_status
     s.payment_status = "Approved"
     s.approved_by = current_user.name
@@ -3461,10 +3531,9 @@ def mark_salary_paid(
     payload: MarkPaidRequest,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+    s = _get_dept_salary(db, sal_id, dept)
     old = s.payment_status
     s.payment_status = "Paid"
     s.payment_date = payload.payment_date
@@ -3505,10 +3574,8 @@ def mark_salary_paid(
 
 
 @router.post("/salary/{sal_id}/hold")
-def hold_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+def hold_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    s = _get_dept_salary(db, sal_id, dept)
     old = s.payment_status
     s.payment_status = "On Hold"
     db.add(HRSalaryAudit(salary_id=s.id, action="hold", old_status=old, new_status="On Hold", changed_by=current_user.name))
@@ -3539,10 +3606,8 @@ def hold_salary(sal_id: int, db: Session = Depends(get_db), current_user: User =
 
 
 @router.delete("/salary/{sal_id}")
-def delete_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+def delete_salary(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    s = _get_dept_salary(db, sal_id, dept)
     emp_name = s.employee.name if s.employee else "Employee"
     sal_month = s.month
     sal_year = s.year
@@ -3580,11 +3645,12 @@ async def upload_salary_proof(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+    s = _get_dept_salary(db, sal_id, dept)
     content = await read_upload_bytes(file)
+    if len(content) > 100 * 1024:
+        raise HTTPException(status_code=413, detail="File too large! Maximum allowed size is 100 KB.")
     url = save_upload_bytes(content, file.filename or "proof", subfolder="hr/payments")
     s.payment_proof_url = url
     db.commit()
@@ -3592,12 +3658,10 @@ async def upload_salary_proof(
 
 
 @router.get("/salary/{sal_id}/slip")
-def salary_slip(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    s = db.get(HRSalary, sal_id)
-    if not s:
-        raise HTTPException(404, "Salary record not found")
+def salary_slip(sal_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
+    s = _get_dept_salary(db, sal_id, dept)
     emp = s.employee
-    paid_days = _build_salary_paid_days_map([s], db).get(s.id, float(s.present_days or 0))
+    paid_days = _build_salary_paid_days_map([s], db, dept=dept).get(s.id, float(s.present_days or 0))
     MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June",
                    "July", "August", "September", "October", "November", "December"]
     return {
@@ -3680,8 +3744,9 @@ def _filtered_leave_employees(
     employee_code: Optional[str] = None,
     group_name: Optional[str] = None,
     location: Optional[str] = None,
+    dept: str = "head_office",
 ):
-    q = db.query(HREmployee).filter(HREmployee.is_active == True)
+    q = db.query(HREmployee).filter(HREmployee.hr_department == dept, HREmployee.is_active == True)
     if search:
         term = f"%{search.strip()}%"
         q = q.filter(HREmployee.name.ilike(term) | HREmployee.employee_code.ilike(term))
@@ -3843,6 +3908,7 @@ def get_leave_popup_info(
     month: int = Query(...),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     info = hr_leave.get_employee_leave_popup_info(db, employee_id, year, month)
     db.commit()
@@ -3860,11 +3926,12 @@ def get_leave_balances(
     location: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     norm_mode = "month" if str(mode).lower() == "month" else "year"
     eff_month = (month or date.today().month) if norm_mode == "month" else None
-    employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location)
+    employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location, dept=dept)
     rows = _build_leave_balance_rows(db, year, employees, mode=norm_mode, month=eff_month)
     return {"mode": norm_mode, "year": year, "month": eff_month, "employees": rows}
 
@@ -3880,6 +3947,7 @@ def export_leave_balances(
     location: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     import calendar as cal_module
@@ -3887,7 +3955,7 @@ def export_leave_balances(
 
     norm_mode = "month" if str(mode).lower() == "month" else "year"
     eff_month = (month or date.today().month) if norm_mode == "month" else None
-    employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location)
+    employees = _filtered_leave_employees(db, search=search, employee_code=employee_code, group_name=group_name, location=location, dept=dept)
     rows = _build_leave_balance_rows(db, year, employees, mode=norm_mode, month=eff_month)
 
     wb = openpyxl.Workbook()
@@ -3943,11 +4011,10 @@ def get_employee_leave_details(
     leave_type: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
-    emp = db.get(HREmployee, employee_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, employee_id, dept)
 
     accounts = hr_leave.sync_employee_leave_year(db, employee_id, year)
     pl = accounts["PL"]
@@ -4047,6 +4114,7 @@ def adjust_employee_leave(
     payload: LeaveAdjustmentPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     if payload.leave_type not in ("PL", "CCL"):
@@ -4061,9 +4129,7 @@ def adjust_employee_leave(
     if payload.transaction_type not in ("Adjustment", "Encashment"):
         raise HTTPException(400, "transaction_type must be 'Adjustment' or 'Encashment'.")
 
-    emp = db.get(HREmployee, payload.employee_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, payload.employee_id, dept)
 
     adj_date = payload.adjustment_date or date(payload.calendar_year, 1, 1)
     if adj_date.year != payload.calendar_year:
@@ -4141,6 +4207,7 @@ def manual_edit_employee_leave(
     payload: LeaveManualEditPayload,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     """Manually edit PL Opening (previous year carry-forward) and/or PL/CCL balance adjustments."""
     _require_hr_admin(current_user, db)
@@ -4149,9 +4216,7 @@ def manual_edit_employee_leave(
     if payload.pl_opening_balance is not None and payload.pl_opening_balance < 0:
         raise HTTPException(400, "PL Opening balance cannot be negative.")
 
-    emp = db.get(HREmployee, payload.employee_id)
-    if not emp:
-        raise HTTPException(404, "Employee not found")
+    emp = _get_dept_employee(db, payload.employee_id, dept)
 
     reason = (payload.reason or "").strip() or "Manual leave balance edit"
     today = date.today()
@@ -4440,6 +4505,7 @@ def get_attendance_report(
     location: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     norm_mode = "year" if str(mode).lower() == "year" else "month"
@@ -4450,6 +4516,7 @@ def get_attendance_report(
         employee_code=employee_code,
         group_name=group_name,
         location=location,
+        dept=dept,
     )
     out_of, rows = _build_attendance_report_rows(
         db, mode=norm_mode, year=year, month=eff_month, employees=employees
@@ -4474,6 +4541,7 @@ def export_attendance_report(
     location: Optional[str] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
 ):
     _require_hr_admin(current_user, db)
     import calendar as cal_module
@@ -4487,6 +4555,7 @@ def export_attendance_report(
         employee_code=employee_code,
         group_name=group_name,
         location=location,
+        dept=dept,
     )
     out_of, rows = _build_attendance_report_rows(
         db, mode=norm_mode, year=year, month=eff_month, employees=employees

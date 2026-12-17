@@ -170,3 +170,43 @@ def require_admin_for_write(
         )
     return user
 
+VALID_HR_DEPARTMENTS = ("head_office", "site")
+
+
+def user_hr_department_access(user: Optional[User]) -> str:
+    if not user:
+        return "head_office"
+    if getattr(user, "is_super_admin", False):
+        return "both"
+    val = (getattr(user, "hr_department_access", None) or "head_office").strip().lower()
+    return val if val in ("head_office", "site", "both") else "head_office"
+
+
+def resolve_hr_department(user: User, requested_dept: Optional[str] = None) -> str:
+    allowed = user_hr_department_access(user)
+    if requested_dept is not None and str(requested_dept).strip() != "":
+        dept = str(requested_dept).strip().lower()
+        if dept not in VALID_HR_DEPARTMENTS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid HR department. Must be 'head_office' or 'site'.",
+            )
+        if allowed != "both" and dept != allowed:
+            label = "Head Office Department" if dept == "head_office" else "Site Department"
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"You do not have access to {label}.",
+            )
+        return dept
+    if allowed == "site":
+        return "site"
+    return "head_office"
+
+
+def get_hr_department(
+    x_hr_department: Optional[str] = Header(None, alias="X-HR-Department"),
+    department: Optional[str] = None,
+    current_user: User = Depends(get_current_user),
+) -> str:
+    return resolve_hr_department(current_user, x_hr_department or department)
+
