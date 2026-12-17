@@ -24,6 +24,8 @@ def list_logs(limit: int = 100, workspace: Optional[str] = None, user_name: Opti
             # Also match legacy rows that have NULL or empty workspace (treat them as Marketing)
             if ws == "Marketing":
                 q = q.filter((SystemLog.workspace == ws) | (SystemLog.workspace == None) | (SystemLog.workspace == ""))
+            elif ws == "HR - Head Office":
+                q = q.filter((SystemLog.workspace == ws) | (SystemLog.workspace == "HR"))
             else:
                 q = q.filter(SystemLog.workspace == ws)
         if user_name:

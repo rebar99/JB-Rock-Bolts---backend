@@ -622,6 +622,7 @@ def recent_logins(
         has_store = bool(u.is_super_admin or acc.get("store_purchase") not in (None, "none"))
         has_accounts = bool(u.is_super_admin or acc.get("accounts") not in (None, "none"))
         has_hr = bool(u.is_super_admin or acc.get("hr") not in (None, "none"))
+        hr_dept_access = getattr(u, "hr_department_access", "head_office") or "head_office"
 
         # Filter by requested workspace:
         if filter_ws == "Store":
@@ -632,6 +633,12 @@ def recent_logins(
                 continue
         elif filter_ws == "Accounts":
             if not has_accounts:
+                continue
+        elif filter_ws == "HR - Site":
+            if not (has_hr and (u.is_super_admin or hr_dept_access in ("site", "both"))):
+                continue
+        elif filter_ws == "HR - Head Office":
+            if not (has_hr and (u.is_super_admin or hr_dept_access in ("head_office", "both"))):
                 continue
         elif filter_ws == "HR":
             if not has_hr:

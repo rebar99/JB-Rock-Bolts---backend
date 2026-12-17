@@ -74,6 +74,10 @@ def _get_config(db: Session, dept: str = "head_office") -> dict:
     return {r.config_key: r.config_value for r in rows}
 
 
+def _hr_log_workspace(dept: str = "head_office") -> str:
+    return "HR - Site" if dept == "site" else "HR - Head Office"
+
+
 def _get_dept_employee(db: Session, emp_id: int, dept: str) -> HREmployee:
     emp = db.get(HREmployee, emp_id)
     if not emp or (emp.hr_department or "head_office") != dept:
@@ -634,7 +638,7 @@ def create_hr_group(
             entity_name=grp.name,
             details=f"Admin {current_user.name} added Group Name '{grp.name}'.",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -683,7 +687,7 @@ def update_hr_group(
             entity_name=grp.name,
             details=f"Admin {current_user.name} renamed Group Name '{old_name}' to '{new_name}'.",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -733,7 +737,7 @@ def delete_hr_group(
             entity_name=old_name,
             details=f"Admin {current_user.name} deleted Group Name '{old_name}' (unassigned from {assigned_count} employee(s)).",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -810,7 +814,7 @@ def create_hr_location(
             entity_name=loc.name,
             details=f"Admin {current_user.name} added Location '{loc.name}'.",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -859,7 +863,7 @@ def update_hr_location(
             entity_name=loc.name,
             details=f"Admin {current_user.name} renamed Location '{old_name}' to '{new_name}'.",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -909,7 +913,7 @@ def delete_hr_location(
             entity_name=old_name,
             details=f"Admin {current_user.name} deleted Location '{old_name}' (unassigned from {assigned_count} employee(s)).",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -992,7 +996,7 @@ def reorder_employees(
             details=f"Admin {current_user.name} saved new employee display arrangement for {len(payload.employee_ids)} employees.",
             changed_fields=f"Reordered {len(payload.employee_ids)} employees",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -1045,7 +1049,7 @@ def create_employee(
             details=f"New employee {emp.name} ({emp.employee_code}) added. Designation: {emp.designation or '—'}, Location: {emp.location or '—'}, Salary: ₹{float(emp.present_salary or 0):,.2f}.",
             changed_fields=f"Code: {emp.employee_code}, Desig: {emp.designation or '—'}, Salary: ₹{float(emp.present_salary or 0):,.2f}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -1180,7 +1184,7 @@ def update_employee(
             details=details_text,
             changed_fields=changed_fields_text,
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -1219,7 +1223,7 @@ def toggle_employee_status(
             details=f"Employee {emp.name} ({emp.employee_code}) status changed to {status_label} by {current_user.name}." + (f" Inactive Date: {emp.inactive_date}" if not emp.is_active and emp.inactive_date else ""),
             changed_fields=f"Status: {status_label}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -1264,7 +1268,7 @@ def delete_employee(
             details=f"Employee {emp_name} ({emp_code}) deleted by {current_user.name}.",
             changed_fields=f"Deleted: {emp_name} ({emp_code})",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -1544,7 +1548,7 @@ def mark_attendance(
                 details=f"Attendance for {emp.name} ({emp.employee_code}) on {dt_str} marked as {new_name} (was {old_name}) by {current_user.name}.",
                 changed_fields=f"{dt_str}: {old_name} → {new_name}",
                 user=current_user.name,
-                workspace="HR",
+                workspace=_hr_log_workspace(dept),
             )
             db.add(log)
             db.commit()
@@ -1635,7 +1639,7 @@ def bulk_mark_attendance(
                 details=f"Bulk attendance marked for {len(valid_records)} record(s) by {current_user.name}.",
                 changed_fields=f"{len(valid_records)} attendance records updated",
                 user=current_user.name,
-                workspace="HR",
+                workspace=_hr_log_workspace(dept),
             )
             db.add(log)
             db.commit()
@@ -1703,7 +1707,7 @@ def close_attendance(
             details=f"Attendance for {m_name} {payload.year} locked and closed by {current_user.name}." + (f" Notes: {payload.notes}" if payload.notes else ""),
             changed_fields=f"Status: Closed/Locked ({m_name} {payload.year})",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -1744,7 +1748,7 @@ def reopen_attendance(
             details=f"Attendance for {m_name} {payload.year} reopened by {current_user.name}." + (f" Notes: {payload.notes}" if payload.notes else ""),
             changed_fields=f"Status: Reopened ({m_name} {payload.year})",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -1837,7 +1841,7 @@ def mark_ot(
             details=f"OT {payload.ot_hours} hrs for {emp.name} ({emp.employee_code}) on {dt_str} by {current_user.name}. Remarks: {payload.ot_remarks or '—'}",
             changed_fields=f"{dt_str}: OT = {payload.ot_hours} hrs",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -2215,7 +2219,7 @@ def update_performance_employee_selection(
             details=f"{current_user.name} updated tracked employees for Attendance Performance & Sunday Working ({len(valid_ids)} selected).",
             changed_fields=f"Selected Employees: {len(valid_ids)}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -2431,7 +2435,7 @@ def update_salary_config(
             details=f"Salary configuration updated by {current_user.name}: {cfg_summary}.",
             changed_fields=cfg_summary,
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -3083,7 +3087,7 @@ def generate_salary(
             details=f"Salary for {emp.name} ({emp.employee_code}) generated for {m_name} {payload.year} by {current_user.name}. Net Salary: ₹{float(sal.net_salary or 0):,.2f}.",
             changed_fields=f"Net: ₹{float(sal.net_salary or 0):,.2f}, Basic: ₹{float(sal.basic_salary or 0):,.2f}, Present: {sal.present_days} days",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -3369,7 +3373,7 @@ def update_salary(
             details=f"Salary for {emp_name} ({m_name} {s.year}) updated by {current_user.name}. Net: ₹{float(s.net_salary or 0):,.2f}, Deductions: ₹{float(s.total_deductions or 0):,.2f}.",
             changed_fields=f"Net: ₹{float(s.net_salary or 0):,.2f}, Gross: ₹{float(s.gross_salary or 0):,.2f}, Ded: ₹{float(s.total_deductions or 0):,.2f}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -3480,7 +3484,7 @@ def recalculate_salary(
             details=f"Salary for {emp.name} ({m_name} {s.year}) recalculated from latest attendance by {current_user.name}. Net: ₹{float(s.net_salary or 0):,.2f}.",
             changed_fields=f"Basic: ₹{old_basic:,.0f} → ₹{float(s.basic_salary or 0):,.0f}, Net: ₹{old_net:,.0f} → ₹{float(s.net_salary or 0):,.0f}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -3513,7 +3517,7 @@ def approve_salary(sal_id: int, db: Session = Depends(get_db), current_user: Use
             details=f"Salary for {emp_name} ({m_name} {s.year}) approved by {current_user.name}. Amount: ₹{float(s.net_salary or 0):,.2f}.",
             changed_fields=f"Status: {old} → Approved, Net: ₹{float(s.net_salary or 0):,.2f}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -3561,7 +3565,7 @@ def mark_salary_paid(
             details=f"Salary for {emp_name} ({m_name} {s.year}) marked as Paid by {current_user.name}. Amount: ₹{float(s.net_salary or 0):,.2f}. Mode: {payload.payment_mode or '—'}" + (f", Ref: {payload.transaction_ref}" if payload.transaction_ref else ""),
             changed_fields=f"Status: {old} → Paid, Mode: {payload.payment_mode}, Date: {payload.payment_date}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -3593,7 +3597,7 @@ def hold_salary(sal_id: int, db: Session = Depends(get_db), current_user: User =
             details=f"Salary for {emp_name} ({m_name} {s.year}) put On Hold by {current_user.name}.",
             changed_fields=f"Status: {old} → On Hold",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -3627,7 +3631,7 @@ def delete_salary(sal_id: int, db: Session = Depends(get_db), current_user: User
             details=f"Salary record for {emp_name} ({m_name} {sal_year}) deleted by {current_user.name}.",
             changed_fields=f"Deleted salary {m_name} {sal_year} (₹{net_amt:,.2f})",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         )
         db.add(log)
         db.commit()
@@ -4186,7 +4190,7 @@ def adjust_employee_leave(
             details=f"{payload.transaction_type} of {payload.adjustment_days:+g} {payload.leave_type} day(s) for {emp.name} ({payload.calendar_year}) by {current_user.name}. Reason: {reason}",
             changed_fields=f"{payload.leave_type} ({payload.calendar_year}): {payload.adjustment_days:+g}d -> Bal {updated.closing_balance:g}",
             user=current_user.name,
-            workspace="HR",
+            workspace=_hr_log_workspace(dept),
         ))
         db.commit()
     except Exception:
@@ -4364,7 +4368,7 @@ def manual_edit_employee_leave(
                 details=f"Manual leave balance edit for {emp.name} ({payload.calendar_year}) by {current_user.name}: {', '.join(changes)}. Reason: {reason}",
                 changed_fields=f"{payload.calendar_year}: {', '.join(changes)}",
                 user=current_user.name,
-                workspace="HR",
+                workspace=_hr_log_workspace(dept),
             ))
 
         db.commit()

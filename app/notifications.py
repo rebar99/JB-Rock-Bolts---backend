@@ -60,8 +60,11 @@ def _normalize_workspace(ws: str) -> str:
         return "Marketing"
     if ws.lower().startswith("account"):
         return "Accounts"
-    if ws.lower() == "hr":
-        return "HR"
+    ws_low = ws.lower()
+    if ws_low in ("hr - site", "hr_site", "site department", "hr (site)"):
+        return "HR - Site"
+    if ws_low in ("hr", "hr - head office", "hr_head_office", "head office", "head office department", "hr (head office)"):
+        return "HR - Head Office"
     return ws  # Other workspaces (e.g. "Software Selection") pass through
 
 
