@@ -19,6 +19,7 @@ from app.models.models import (
     HRAttendanceClose,
     HRAttendanceTrackedEmployee,
     HREmployee,
+    HREmployeeCategory,
     HREmployeeLeaveAccount,
     HRGroup,
     HRLeaveTransaction,
@@ -31,7 +32,7 @@ from app.models.models import (
 )
 from app.services import hr_leave
 from app.routers.upload_helpers import make_excel_response, read_upload_bytes, save_upload_bytes, style_header_row
-from app.utils.auth import get_current_user, application_role, get_hr_department
+from app.utils.auth import get_current_user, application_role, get_hr_department, require_super_admin, user_hr_department_access, user_hr_allowed_depts
 from app import notifications
 
 router = APIRouter(prefix="/api/hr", tags=["HR Department"])
@@ -69,8 +70,9 @@ def _ensure_salary_config(db: Session, dept: str = "head_office"):
 
 
 def _get_config(db: Session, dept: str = "head_office") -> dict:
-    _ensure_salary_config(db, dept)
-    rows = db.query(HRSalaryConfig).filter(HRSalaryConfig.hr_department == dept).all()
+    eff_dept = "head_office" if dept == "all" else dept
+    _ensure_salary_config(db, eff_dept)
+    rows = db.query(HRSalaryConfig).filter(HRSalaryConfig.hr_department == eff_dept).all()
     return {r.config_key: r.config_value for r in rows}
 
 
@@ -78,11 +80,243 @@ def _hr_log_workspace(dept: str = "head_office") -> str:
     return "HR - Site" if dept == "site" else "HR - Head Office"
 
 
-def _get_dept_employee(db: Session, emp_id: int, dept: str) -> HREmployee:
+DEFAULT_EMPLOYEE_CATEGORIES = [
+    ("head_office", "Rebar Employee", 1),
+    ("site", "Site Employee", 2),
+]
+
+
+def _ensure_employee_categories(db: Session) -> None:
+    existing = db.query(HREmployeeCategory.code).all()
+    existing_codes = {r[0] for r in existing}
+    if not existing_codes:
+        for code, name, order in DEFAULT_EMPLOYEE_CATEGORIES:
+            db.add(HREmployeeCategory(code=code, name=name, display_order=order, is_active=True))
+        db.commit()
+
+
+class EmployeeCategoryCreate(BaseModel):
+    name: str
+
+
+class EmployeeCategoryUpdate(BaseModel):
+    name: str
+
+
+def _slugify_category_code(name: str, existing_codes: set[str]) -> str:
+    base = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_") or "category"
+    base = base[:24]
+    code = base
+    idx = 2
+    while code in existing_codes:
+        suffix = f"_{idx}"
+        code = f"{base[:30 - len(suffix)]}{suffix}"
+        idx += 1
+    return code
+
+
+@router.get("/categories")
+def list_employee_categories(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _ensure_employee_categories(db)
+    cats = (
+        db.query(HREmployeeCategory)
+        .filter(HREmployeeCategory.is_active == True)
+        .order_by(HREmployeeCategory.display_order.asc(), HREmployeeCategory.id.asc())
+        .all()
+    )
+    counts = dict(
+        db.query(HREmployee.hr_department, func.count(HREmployee.id))
+        .group_by(HREmployee.hr_department)
+        .all()
+    )
+    return [
+        {
+            "id": c.id,
+            "code": c.code,
+            "name": c.name,
+            "display_order": c.display_order,
+            "employee_count": int(counts.get(c.code, 0) or 0),
+        }
+        for c in cats
+    ]
+
+
+@router.post("/categories")
+def create_employee_category(
+    payload: EmployeeCategoryCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    _ensure_employee_categories(db)
+    name = (payload.name or "").strip()
+    if not name:
+        raise HTTPException(400, "Category name is required.")
+    dup = (
+        db.query(HREmployeeCategory)
+        .filter(func.lower(HREmployeeCategory.name) == name.lower())
+        .first()
+    )
+    if dup:
+        raise HTTPException(400, f"Category '{name}' already exists.")
+    existing_codes = {r[0] for r in db.query(HREmployeeCategory.code).all()}
+    code = _slugify_category_code(name, existing_codes)
+    max_order = db.query(func.max(HREmployeeCategory.display_order)).scalar() or 0
+    cat = HREmployeeCategory(
+        code=code,
+        name=name,
+        display_order=int(max_order) + 1,
+        is_active=True,
+        created_by=current_user.name,
+    )
+    db.add(cat)
+    db.commit()
+    db.refresh(cat)
+    _ensure_salary_config(db, code)
+    try:
+        log = SystemLog(
+            action="Category Created",
+            entity_type="HREmployee",
+            entity_name=cat.name,
+            details=f"Employee category '{cat.name}' ({cat.code}) added by {current_user.name}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {"id": cat.id, "code": cat.code, "name": cat.name, "display_order": cat.display_order, "employee_count": 0}
+
+
+@router.put("/categories/{cat_id}")
+def update_employee_category(
+    cat_id: int,
+    payload: EmployeeCategoryUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    cat = db.get(HREmployeeCategory, cat_id)
+    if not cat:
+        raise HTTPException(404, "Category not found.")
+    new_name = (payload.name or "").strip()
+    if not new_name:
+        raise HTTPException(400, "Category name is required.")
+    dup = (
+        db.query(HREmployeeCategory)
+        .filter(func.lower(HREmployeeCategory.name) == new_name.lower(), HREmployeeCategory.id != cat_id)
+        .first()
+    )
+    if dup:
+        raise HTTPException(400, f"Category '{new_name}' already exists.")
+    old_name = cat.name
+    cat.name = new_name
+    db.commit()
+    db.refresh(cat)
+    try:
+        log = SystemLog(
+            action="Category Renamed",
+            entity_type="HREmployee",
+            entity_name=cat.name,
+            details=f"Employee category '{old_name}' renamed to '{cat.name}' by {current_user.name}.",
+            changed_fields=f"Name: {old_name} → {cat.name}",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {"id": cat.id, "code": cat.code, "name": cat.name, "display_order": cat.display_order}
+
+
+@router.delete("/categories/{cat_id}")
+def delete_employee_category(
+    cat_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    cat = db.get(HREmployeeCategory, cat_id)
+    if not cat:
+        raise HTTPException(404, "Category not found.")
+    total_cats = db.query(func.count(HREmployeeCategory.id)).filter(HREmployeeCategory.is_active == True).scalar() or 0
+    if total_cats <= 1:
+        raise HTTPException(400, "At least one employee category must remain.")
+    emp_count = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department == cat.code).scalar() or 0
+    if emp_count > 0:
+        raise HTTPException(400, f"Cannot delete '{cat.name}' because {emp_count} employee(s) exist in this category.")
+    cat_name = cat.name
+    db.delete(cat)
+    db.commit()
+    try:
+        log = SystemLog(
+            action="Category Deleted",
+            entity_type="HREmployee",
+            entity_name=cat_name,
+            details=f"Employee category '{cat_name}' deleted by {current_user.name}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {"success": True}
+
+
+ATTENDANCE_AUTO_LOCK_HOURS = 96
+
+
+def _is_attendance_locked(rec: Optional[HRAttendance]) -> bool:
+    if not rec:
+        return False
+    if getattr(rec, "is_locked", False):
+        return True
+    ref_dt = getattr(rec, "updated_at", None) or getattr(rec, "created_at", None)
+    if not ref_dt:
+        return False
+    if ref_dt.tzinfo is not None:
+        ref_dt = ref_dt.replace(tzinfo=None)
+    return (datetime.now() - ref_dt).total_seconds() >= ATTENDANCE_AUTO_LOCK_HOURS * 3600
+
+
+def _target_depts(db: Session, user: User, dept: str) -> list[str]:
+    if dept == "all":
+        return user_hr_allowed_depts(user, db)[1]
+    return [dept]
+
+
+def _get_dept_employee(db: Session, emp_id: int, dept: str, user: Optional[User] = None) -> HREmployee:
     emp = db.get(HREmployee, emp_id)
-    if not emp or (emp.hr_department or "head_office") != dept:
+    emp_dept = (emp.hr_department or "head_office") if emp else None
+    if not emp:
+        raise HTTPException(404, "Employee not found")
+    if dept == "all":
+        allowed = user_hr_allowed_depts(user, db)[1] if user else None
+        if allowed is not None and emp_dept not in allowed:
+            raise HTTPException(404, "Employee not found")
+    elif emp_dept != dept:
         raise HTTPException(404, "Employee not found")
     return emp
+
+
+def _category_rank_map(db: Session) -> dict[str, int]:
+    _ensure_employee_categories(db)
+    cats = (
+        db.query(HREmployeeCategory)
+        .filter(HREmployeeCategory.is_active == True)
+        .order_by(HREmployeeCategory.display_order.asc(), HREmployeeCategory.id.asc())
+        .all()
+    )
+    return {c.code: idx for idx, c in enumerate(cats)}
 
 
 def _get_dept_salary(db: Session, sal_id: int, dept: str) -> HRSalary:
@@ -90,7 +324,7 @@ def _get_dept_salary(db: Session, sal_id: int, dept: str) -> HRSalary:
     if not s:
         raise HTTPException(404, "Salary record not found")
     emp = s.employee or db.get(HREmployee, s.employee_id)
-    if not emp or (emp.hr_department or "head_office") != dept:
+    if not emp or (dept != "all" and (emp.hr_department or "head_office") != dept):
         raise HTTPException(404, "Salary record not found")
     return s
 
@@ -316,73 +550,98 @@ class ToggleStatusRequest(BaseModel):
 def hr_dashboard(
     month: Optional[int] = Query(None),
     year: Optional[int] = Query(None),
+    day: Optional[int] = Query(None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    dept: str = Depends(get_hr_department),
 ):
     today = date.today()
     sel_month = month or today.month
     sel_year = year or today.year
+    days_in_sel_month = calendar.monthrange(sel_year, sel_month)[1]
+    is_current_month_flag = (sel_month == today.month and sel_year == today.year)
+    if day is not None and day > 0:
+        sel_day = min(day, days_in_sel_month)
+        target_date = date(sel_year, sel_month, sel_day)
+    elif day == 0:
+        sel_day = None
+        target_date = None
+    elif is_current_month_flag:
+        sel_day = today.day
+        target_date = today
+    else:
+        sel_day = None
+        target_date = None
+
+    _ensure_employee_categories(db)
+    allowed_depts = [
+        c.code
+        for c in db.query(HREmployeeCategory)
+        .filter(HREmployeeCategory.is_active == True)
+        .order_by(HREmployeeCategory.display_order.asc(), HREmployeeCategory.id.asc())
+        .all()
+    ] or ["head_office", "site"]
+    dept = allowed_depts[0]
 
     MONTH_NAMES = [
         "", "January", "February", "March", "April", "May", "June",
         "July", "August", "September", "October", "November", "December"
     ]
 
-    total_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department == dept).scalar() or 0
-    active_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department == dept, HREmployee.is_active == True).scalar() or 0
+    total_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department.in_(allowed_depts)).scalar() or 0
+    active_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department.in_(allowed_depts), HREmployee.is_active == True).scalar() or 0
 
     PRESENT_STATUSES = ["P", "TR", "WO", "HOL", "CL"]
     LEAVE_STATUSES = ["A", "H", "HD", "HP", "L", "PL", "CCL", "UL"]
 
-    # Today's live attendance
+    # Selected day (or today's) live attendance
+    att_date_for_count = target_date or today
     present_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
         HREmployee, HRAttendance.employee_id == HREmployee.id
     ).filter(
-        HREmployee.hr_department == dept,
-        HRAttendance.attendance_date == today, HRAttendance.status.in_(PRESENT_STATUSES),
+        HREmployee.hr_department.in_(allowed_depts),
+        HRAttendance.attendance_date == att_date_for_count, HRAttendance.status.in_(PRESENT_STATUSES),
     ).scalar() or 0
 
     leave_today = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
         HREmployee, HRAttendance.employee_id == HREmployee.id
     ).filter(
-        HREmployee.hr_department == dept,
-        HRAttendance.attendance_date == today, HRAttendance.status.in_(LEAVE_STATUSES),
+        HREmployee.hr_department.in_(allowed_depts),
+        HRAttendance.attendance_date == att_date_for_count, HRAttendance.status.in_(LEAVE_STATUSES),
     ).scalar() or 0
 
     # Selected month attendance close status
     att_close = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.hr_department == dept,
+        HRAttendanceClose.hr_department.in_(allowed_depts),
         HRAttendanceClose.month == sel_month, HRAttendanceClose.year == sel_year,
+        HRAttendanceClose.is_closed == True,
     ).first()
     is_attendance_closed = bool(att_close and att_close.is_closed)
 
     employees_present_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
         HREmployee, HRAttendance.employee_id == HREmployee.id
     ).filter(
-        HREmployee.hr_department == dept,
+        HREmployee.hr_department.in_(allowed_depts),
         HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(PRESENT_STATUSES),
     ).scalar() or 0
 
     employees_on_leave_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
         HREmployee, HRAttendance.employee_id == HREmployee.id
     ).filter(
-        HREmployee.hr_department == dept,
+        HREmployee.hr_department.in_(allowed_depts),
         HRAttendance.month == sel_month, HRAttendance.year == sel_year, HRAttendance.status.in_(LEAVE_STATUSES),
     ).scalar() or 0
 
     # Detailed lists for clickable dashboard cards
-    is_current_month_flag = (sel_month == today.month and sel_year == today.year)
     emp_map = {
         e.id: e
-        for e in db.query(HREmployee).filter(HREmployee.hr_department == dept).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+        for e in db.query(HREmployee).filter(HREmployee.hr_department.in_(allowed_depts)).order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
     }
 
     present_details = []
     leave_details = []
 
-    if is_current_month_flag:
-        today_att = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(HREmployee.hr_department == dept, HRAttendance.attendance_date == today).all()
+    if target_date is not None:
+        today_att = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(HREmployee.hr_department.in_(allowed_depts), HRAttendance.attendance_date == target_date).all()
         for rec in today_att:
             e = emp_map.get(rec.employee_id)
             if not e:
@@ -402,7 +661,7 @@ def hr_dashboard(
                 leave_details.append(item)
     else:
         month_att = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(
-            HREmployee.hr_department == dept,
+            HREmployee.hr_department.in_(allowed_depts),
             HRAttendance.month == sel_month,
             HRAttendance.year == sel_year,
             HRAttendance.status.in_(PRESENT_STATUSES + LEAVE_STATUSES),
@@ -463,7 +722,7 @@ def hr_dashboard(
 
     # Selected month salaries
     month_salaries = db.query(HRSalary).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(
-        HREmployee.hr_department == dept,
+        HREmployee.hr_department.in_(allowed_depts),
         HRSalary.month == sel_month, HRSalary.year == sel_year,
     ).all()
 
@@ -494,10 +753,10 @@ def hr_dashboard(
 
     # Historical monthly summary (all months that have salary or attendance records)
     months_seen = set()
-    sal_months = db.query(HRSalary.year, HRSalary.month).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(HREmployee.hr_department == dept).distinct().all()
+    sal_months = db.query(HRSalary.year, HRSalary.month).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(HREmployee.hr_department.in_(allowed_depts)).distinct().all()
     for y, m in sal_months:
         months_seen.add((y, m))
-    att_months = db.query(HRAttendanceClose.year, HRAttendanceClose.month).filter(HRAttendanceClose.hr_department == dept).distinct().all()
+    att_months = db.query(HRAttendanceClose.year, HRAttendanceClose.month).filter(HRAttendanceClose.hr_department.in_(allowed_depts)).distinct().all()
     for y, m in att_months:
         months_seen.add((y, m))
     months_seen.add((today.year, today.month))
@@ -505,8 +764,8 @@ def hr_dashboard(
     sorted_months = sorted(list(months_seen), key=lambda x: (x[0], x[1]), reverse=True)
     history_records = []
     for y, m in sorted_months:
-        m_sals = db.query(HRSalary).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(HREmployee.hr_department == dept, HRSalary.month == m, HRSalary.year == y).all()
-        m_close = db.query(HRAttendanceClose).filter(HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == m, HRAttendanceClose.year == y).first()
+        m_sals = db.query(HRSalary).join(HREmployee, HRSalary.employee_id == HREmployee.id).filter(HREmployee.hr_department.in_(allowed_depts), HRSalary.month == m, HRSalary.year == y).all()
+        m_close = db.query(HRAttendanceClose).filter(HRAttendanceClose.hr_department.in_(allowed_depts), HRAttendanceClose.month == m, HRAttendanceClose.year == y, HRAttendanceClose.is_closed == True).first()
         m_total = sum(float(s.net_salary or 0) for s in m_sals)
         m_paid = sum(float(s.net_salary or 0) for s in m_sals if s.payment_status == "Paid")
         m_pending = sum(float(s.net_salary or 0) for s in m_sals if s.payment_status in ("Pending", "Approved"))
@@ -524,7 +783,6 @@ def hr_dashboard(
         })
 
     # Month calendar summary (Total Days, Sundays/Week Offs, Holidays, Expected Working Days)
-    days_in_sel_month = calendar.monthrange(sel_year, sel_month)[1]
     sundays_in_month = sum(
         1 for d in range(1, days_in_sel_month + 1)
         if date(sel_year, sel_month, d).weekday() == 6
@@ -532,7 +790,7 @@ def hr_dashboard(
     hol_dates = {
         rec.attendance_date
         for rec in db.query(HRAttendance.attendance_date).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(
-            HREmployee.hr_department == dept,
+            HREmployee.hr_department.in_(allowed_depts),
             HRAttendance.month == sel_month,
             HRAttendance.year == sel_year,
             HRAttendance.status == "HOL",
@@ -545,10 +803,13 @@ def hr_dashboard(
 
     return {
         "selected_period": {
+            "day": sel_day,
             "month": sel_month,
             "year": sel_year,
             "month_name": MONTH_NAMES[sel_month],
+            "date": target_date.isoformat() if target_date else None,
             "is_current_month": (sel_month == today.month and sel_year == today.year),
+            "is_today": (target_date == today) if target_date else False,
         },
         "month_summary": {
             "days_in_month": days_in_sel_month,
@@ -592,13 +853,13 @@ def _require_hr_admin(current_user: User, db: Session):
 
 @router.get("/groups")
 def list_hr_groups(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
-    groups = db.query(HRGroup).filter(HRGroup.hr_department == dept).order_by(HRGroup.name.asc()).all()
-    counts_rows = (
-        db.query(func.lower(func.trim(HREmployee.group_name)), func.count(HREmployee.id))
-        .filter(HREmployee.hr_department == dept, HREmployee.group_name != None, HREmployee.group_name != "")
-        .group_by(func.lower(func.trim(HREmployee.group_name)))
-        .all()
+    target_depts = _target_depts(db, current_user, dept)
+    grp_q = db.query(HRGroup).filter(HRGroup.hr_department.in_(target_depts))
+    cnt_q = db.query(func.lower(func.trim(HREmployee.group_name)), func.count(HREmployee.id)).filter(
+        HREmployee.hr_department.in_(target_depts), HREmployee.group_name != None, HREmployee.group_name != ""
     )
+    groups = grp_q.order_by(HRGroup.name.asc()).all()
+    counts_rows = cnt_q.group_by(func.lower(func.trim(HREmployee.group_name))).all()
     count_map = {k: cnt for k, cnt in counts_rows if k}
     return [
         {
@@ -767,14 +1028,15 @@ def _seed_hr_locations_if_empty(db: Session, dept: str = "head_office"):
 
 @router.get("/locations")
 def list_hr_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
-    _seed_hr_locations_if_empty(db, dept)
-    locs = db.query(HRLocation).filter(HRLocation.hr_department == dept).order_by(HRLocation.name.asc()).all()
-    counts_rows = (
-        db.query(func.lower(func.trim(HREmployee.location)), func.count(HREmployee.id))
-        .filter(HREmployee.hr_department == dept, HREmployee.location != None, HREmployee.location != "")
-        .group_by(func.lower(func.trim(HREmployee.location)))
-        .all()
+    target_depts = _target_depts(db, current_user, dept)
+    if dept != "all":
+        _seed_hr_locations_if_empty(db, dept)
+    loc_q = db.query(HRLocation).filter(HRLocation.hr_department.in_(target_depts))
+    cnt_q = db.query(func.lower(func.trim(HREmployee.location)), func.count(HREmployee.id)).filter(
+        HREmployee.hr_department.in_(target_depts), HREmployee.location != None, HREmployee.location != ""
     )
+    locs = loc_q.order_by(HRLocation.name.asc()).all()
+    counts_rows = cnt_q.group_by(func.lower(func.trim(HREmployee.location))).all()
     count_map = {k: cnt for k, cnt in counts_rows if k}
     return [
         {
@@ -924,15 +1186,18 @@ def delete_hr_location(
 
 @router.get("/employees/meta/designations")
 def get_designations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
-    rows = db.query(HREmployee.designation).filter(HREmployee.hr_department == dept, HREmployee.designation != None).distinct().all()
+    target_depts = _target_depts(db, current_user, dept)
+    rows = db.query(HREmployee.designation).filter(HREmployee.hr_department.in_(target_depts), HREmployee.designation != None).distinct().all()
     return sorted([r[0] for r in rows if r[0]])
 
 
 @router.get("/employees/meta/locations")
 def get_locations(db: Session = Depends(get_db), current_user: User = Depends(get_current_user), dept: str = Depends(get_hr_department)):
-    _seed_hr_locations_if_empty(db, dept)
-    loc_rows = db.query(HRLocation.name).filter(HRLocation.hr_department == dept).all()
-    emp_rows = db.query(HREmployee.location).filter(HREmployee.hr_department == dept, HREmployee.location != None).distinct().all()
+    target_depts = _target_depts(db, current_user, dept)
+    if dept != "all":
+        _seed_hr_locations_if_empty(db, dept)
+    loc_rows = db.query(HRLocation.name).filter(HRLocation.hr_department.in_(target_depts)).all()
+    emp_rows = db.query(HREmployee.location).filter(HREmployee.hr_department.in_(target_depts), HREmployee.location != None).distinct().all()
     names = {r[0].strip() for r in loc_rows if r[0] and r[0].strip()}
     for (r,) in emp_rows:
         if r and r.strip():
@@ -956,7 +1221,8 @@ def list_employees(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    q = db.query(HREmployee).filter(HREmployee.hr_department == dept)
+    target_depts = _target_depts(db, current_user, dept)
+    q = db.query(HREmployee).filter(HREmployee.hr_department.in_(target_depts))
     if is_active is not None:
         q = q.filter(HREmployee.is_active == is_active)
     if designation:
@@ -972,6 +1238,15 @@ def list_employees(
             | HREmployee.mobile.ilike(f"%{search}%")
         )
     employees = q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    if dept == "all":
+        cat_rank = _category_rank_map(db)
+        employees.sort(
+            key=lambda e: (
+                cat_rank.get(e.hr_department or "head_office", 9999),
+                e.display_order if e.display_order is not None else 0,
+                e.id,
+            )
+        )
     return [_employee_to_dict(e, detail=False) for e in employees]
 
 
@@ -1015,6 +1290,8 @@ def create_employee(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
+    if dept == "all":
+        raise HTTPException(400, "Please select a specific employee category to add an employee.")
     req_code = (payload.employee_code or "").strip().upper()
     code = req_code if req_code else _next_employee_code(db, dept)
     existing = db.query(HREmployee).filter(HREmployee.employee_code == code, HREmployee.hr_department == dept).first()
@@ -1327,7 +1604,8 @@ def get_monthly_attendance(
     dept: str = Depends(get_hr_department),
 ):
     days_in_month = calendar.monthrange(year, month)[1]
-    q = db.query(HREmployee).filter(HREmployee.hr_department == dept)
+    target_depts = _target_depts(db, current_user, dept)
+    q = db.query(HREmployee).filter(HREmployee.hr_department.in_(target_depts))
     if location:
         q = q.filter(HREmployee.location.ilike(f"%{location}%"))
     if designation:
@@ -1337,15 +1615,28 @@ def get_monthly_attendance(
     if search:
         q = q.filter(HREmployee.name.ilike(f"%{search}%") | HREmployee.employee_code.ilike(f"%{search}%"))
     employees = q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    if dept == "all":
+        cat_rank = _category_rank_map(db)
+        employees.sort(
+            key=lambda e: (
+                cat_rank.get(e.hr_department or "head_office", 9999),
+                e.display_order if e.display_order is not None else 0,
+                e.id,
+            )
+        )
 
-    att_records = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(
-        HREmployee.hr_department == dept, HRAttendance.month == month, HRAttendance.year == year,
-    ).all()
+    att_q = db.query(HRAttendance).join(HREmployee, HRAttendance.employee_id == HREmployee.id).filter(
+        HREmployee.hr_department.in_(target_depts), HRAttendance.month == month, HRAttendance.year == year,
+    )
+    att_records = att_q.all()
     att_map: dict = {}
+    locked_map: dict = {}
     ot_map: dict = {}   # employee_id → {day → ot_hours}
     leave_duration_map: dict = {}  # employee_id → {day → leave_duration}
     for rec in att_records:
         att_map.setdefault(rec.employee_id, {})[rec.attendance_date.day] = rec.status
+        if _is_attendance_locked(rec):
+            locked_map.setdefault(rec.employee_id, {})[rec.attendance_date.day] = True
         if rec.status in ("PL", "L", "CCL") and getattr(rec, "leave_duration", None) is not None:
             leave_duration_map.setdefault(rec.employee_id, {})[rec.attendance_date.day] = float(rec.leave_duration)
         if rec.ot_hours and rec.ot_hours > 0:
@@ -1354,9 +1645,14 @@ def get_monthly_attendance(
                 "ot_remarks": rec.ot_remarks,
             }
 
-    close_rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
-    ).first()
+    if dept == "all":
+        close_rec = db.query(HRAttendanceClose).filter(
+            HRAttendanceClose.month == month, HRAttendanceClose.year == year, HRAttendanceClose.is_closed == True,
+        ).first()
+    else:
+        close_rec = db.query(HRAttendanceClose).filter(
+            HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
+        ).first()
     is_closed = close_rec.is_closed if close_rec else False
 
     result = []
@@ -1406,6 +1702,7 @@ def get_monthly_attendance(
             "inactive_date": inact.isoformat() if inact else None,
             "date_of_joining": doj.isoformat() if doj else None,
             "attendance": emp_att,
+            "locked": locked_map.get(emp.id, {}),
             "leave_durations": leave_duration_map.get(emp.id, {}),
             "ot": emp_ot,
             "total_ot_hours": total_ot_hours if "total_ot_hours" in dir() else 0,
@@ -1439,6 +1736,8 @@ def mark_attendance(
             HRAttendance.attendance_date == payload.attendance_date,
         ).first()
         if existing:
+            if _is_attendance_locked(existing):
+                raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
             try:
                 hr_leave.reverse_attendance_leave_if_needed(
                     db, existing, actor=current_user.name, reason="attendance cleared"
@@ -1457,13 +1756,6 @@ def mark_attendance(
                 "date": payload.attendance_date.isoformat(), "status": None}
     if payload.status not in VALID_STATUSES:
         raise HTTPException(400, f"Invalid status. Use: {sorted(VALID_STATUSES)}")
-    close_rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.hr_department == dept,
-        HRAttendanceClose.month == payload.attendance_date.month,
-        HRAttendanceClose.year == payload.attendance_date.year,
-    ).first()
-    if close_rec and close_rec.is_closed:
-        raise HTTPException(403, "Attendance for this month is locked. Please reopen attendance to make changes.")
     emp = _get_dept_employee(db, payload.employee_id, dept)
     if not emp.is_active:
         raise HTTPException(400, f"Cannot mark attendance: {emp.name} is Inactive.")
@@ -1483,6 +1775,8 @@ def mark_attendance(
         HRAttendance.employee_id == payload.employee_id,
         HRAttendance.attendance_date == payload.attendance_date,
     ).first()
+    if existing and _is_attendance_locked(existing):
+        raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
     old_status = existing.status if existing else "Unmarked"
     try:
         if existing:
@@ -1595,6 +1889,8 @@ def bulk_mark_attendance(
                 HRAttendance.attendance_date == rec.attendance_date,
             ).first()
             if existing:
+                if _is_attendance_locked(existing):
+                    continue
                 hr_leave.reverse_attendance_leave_if_needed(
                     db, existing, actor=current_user.name, reason="bulk attendance edited"
                 )
@@ -1659,9 +1955,14 @@ def attendance_close_status(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
-    ).first()
+    if dept == "all":
+        rec = db.query(HRAttendanceClose).filter(
+            HRAttendanceClose.month == month, HRAttendanceClose.year == year, HRAttendanceClose.is_closed == True,
+        ).first()
+    else:
+        rec = db.query(HRAttendanceClose).filter(
+            HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
+        ).first()
     if not rec:
         return {"month": month, "year": year, "is_closed": False}
     return {
@@ -1797,19 +2098,14 @@ def mark_ot(
             f"Cannot mark OT for {emp.name} before joining date ({emp.date_of_joining.strftime('%d-%m-%Y')}).",
         )
 
-    # Check if month is locked
-    close_rec = db.query(HRAttendanceClose).filter(
-        HRAttendanceClose.hr_department == dept,
-        HRAttendanceClose.month == payload.attendance_date.month,
-        HRAttendanceClose.year == payload.attendance_date.year,
-    ).first()
-    if close_rec and close_rec.is_closed:
-        raise HTTPException(403, "Attendance for this month is locked. Please reopen to add OT.")
-
     existing = db.query(HRAttendance).filter(
         HRAttendance.employee_id == payload.employee_id,
         HRAttendance.attendance_date == payload.attendance_date,
     ).first()
+    if existing and _is_attendance_locked(existing):
+        raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
+    if existing and _is_attendance_locked(existing):
+        raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
 
     if existing:
         # Update only OT fields — do NOT touch status
@@ -3110,7 +3406,8 @@ def list_salaries(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    q = db.query(HRSalary).join(HREmployee).filter(HREmployee.hr_department == dept)
+    target_depts = _target_depts(db, current_user, dept)
+    q = db.query(HRSalary).join(HREmployee).filter(HREmployee.hr_department.in_(target_depts))
     if month:
         q = q.filter(HRSalary.month == month)
     if year:
@@ -3122,6 +3419,17 @@ def list_salaries(
     if employee_id:
         q = q.filter(HRSalary.employee_id == employee_id)
     salaries = q.order_by(HRSalary.year.desc(), HRSalary.month.desc(), HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    if dept == "all":
+        cat_rank = _category_rank_map(db)
+        salaries.sort(
+            key=lambda s: (
+                -(s.year or 0),
+                -(s.month or 0),
+                cat_rank.get((s.employee.hr_department if s.employee else None) or "head_office", 9999),
+                (s.employee.display_order if s.employee and s.employee.display_order is not None else 0),
+                s.employee_id,
+            )
+        )
     paid_days_map = _build_salary_paid_days_map(salaries, db, dept=dept)
     return [_salary_to_dict(s, total_paid_days=paid_days_map.get(s.id)) for s in salaries]
 
@@ -3140,13 +3448,23 @@ def export_salary_excel(
     from openpyxl import Workbook
     from openpyxl.styles import Font
 
-    q = db.query(HRSalary).join(HREmployee).filter(HREmployee.hr_department == dept, HRSalary.month == month, HRSalary.year == year)
+    target_depts = _target_depts(db, current_user, dept)
+    q = db.query(HRSalary).join(HREmployee).filter(HREmployee.hr_department.in_(target_depts), HRSalary.month == month, HRSalary.year == year)
     if status:
         q = q.filter(HRSalary.payment_status == status)
     if group_name:
         q = q.filter(func.lower(func.trim(HREmployee.group_name)) == group_name.strip().lower())
 
     salaries = q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    if dept == "all":
+        cat_rank = _category_rank_map(db)
+        salaries.sort(
+            key=lambda s: (
+                cat_rank.get((s.employee.hr_department if s.employee else None) or "head_office", 9999),
+                (s.employee.display_order if s.employee and s.employee.display_order is not None else 0),
+                s.employee_id,
+            )
+        )
     if not salaries:
         raise HTTPException(404, "No salary records found to export.")
 
@@ -3749,8 +4067,12 @@ def _filtered_leave_employees(
     group_name: Optional[str] = None,
     location: Optional[str] = None,
     dept: str = "head_office",
+    user: Optional[User] = None,
 ):
-    q = db.query(HREmployee).filter(HREmployee.hr_department == dept, HREmployee.is_active == True)
+    target_depts = _target_depts(db, user, dept) if (dept == "all" and user is not None) else ([dept] if dept != "all" else None)
+    q = db.query(HREmployee).filter(HREmployee.is_active == True)
+    if target_depts is not None:
+        q = q.filter(HREmployee.hr_department.in_(target_depts))
     if search:
         term = f"%{search.strip()}%"
         q = q.filter(HREmployee.name.ilike(term) | HREmployee.employee_code.ilike(term))
@@ -3760,7 +4082,17 @@ def _filtered_leave_employees(
         q = q.filter(func.lower(func.trim(HREmployee.group_name)) == group_name.strip().lower())
     if location:
         q = q.filter(HREmployee.location.ilike(f"%{location.strip()}%"))
-    return q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    employees = q.order_by(HREmployee.display_order.asc(), HREmployee.id.asc()).all()
+    if dept == "all":
+        cat_rank = _category_rank_map(db)
+        employees.sort(
+            key=lambda e: (
+                cat_rank.get(e.hr_department or "head_office", 9999),
+                e.display_order if e.display_order is not None else 0,
+                e.id,
+            )
+        )
+    return employees
 
 
 def _build_leave_balance_rows(
@@ -4521,6 +4853,7 @@ def get_attendance_report(
         group_name=group_name,
         location=location,
         dept=dept,
+        user=current_user,
     )
     out_of, rows = _build_attendance_report_rows(
         db, mode=norm_mode, year=year, month=eff_month, employees=employees
@@ -4531,6 +4864,105 @@ def get_attendance_report(
         "month": eff_month,
         "out_of": out_of,
         "employees": rows,
+    }
+
+
+@router.get("/attendance/report/employee/{emp_id}")
+def get_attendance_report_employee_details(
+    emp_id: int,
+    mode: str = Query(default="month"),
+    year: int = Query(default=date.today().year),
+    month: Optional[int] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    _require_hr_admin(current_user, db)
+    emp = _get_dept_employee(db, emp_id, dept, user=current_user)
+    norm_mode = "year" if str(mode).lower() == "year" else "month"
+    eff_month = (month or date.today().month) if norm_mode == "month" else None
+
+    _, summary_rows = _build_attendance_report_rows(
+        db, mode=norm_mode, year=year, month=eff_month, employees=[emp]
+    )
+    summary = summary_rows[0] if summary_rows else {}
+
+    att_q = db.query(HRAttendance).filter(
+        HRAttendance.employee_id == emp.id,
+        HRAttendance.year == year,
+    )
+    if norm_mode == "month" and eff_month:
+        att_q = att_q.filter(HRAttendance.month == eff_month)
+    records = att_q.order_by(HRAttendance.attendance_date.asc()).all()
+
+    status_labels = {
+        "P": "Present",
+        "TR": "Travel / Tour",
+        "PL": "Paid Leave",
+        "L": "Paid Leave",
+        "CCL": "Casual Leave",
+        "WO": "Weekly Off",
+        "CL": "Compensatory Leave",
+        "HOL": "Holiday",
+        "A": "Absent",
+        "H": "Half Day (Deducted)",
+        "HD": "Half Day (No Deduction)",
+        "HP": "Half Day (No Deduction)",
+        "UL": "Unpaid Leave",
+    }
+
+    day_wise = []
+    for rec in records:
+        st = rec.status
+        dur = getattr(rec, "leave_duration", None)
+        label = status_labels.get(st, st)
+        if st in ("PL", "L", "CCL") and dur is not None and float(dur) == 0.5:
+            label = f"{label} (Half Day - 0.5)"
+        day_wise.append({
+            "date": rec.attendance_date.isoformat(),
+            "day": rec.attendance_date.strftime("%a"),
+            "status": "PL" if st == "L" else st,
+            "status_label": label,
+            "leave_duration": float(dur) if dur is not None else None,
+            "ot_hours": float(rec.ot_hours) if getattr(rec, "ot_hours", None) else 0,
+            "ot_remarks": getattr(rec, "ot_remarks", None) or "",
+        })
+
+    cat = db.query(HREmployeeCategory).filter(HREmployeeCategory.code == (emp.hr_department or "head_office")).first()
+
+    lb_rows = _build_leave_balance_rows(db, year, [emp], mode=norm_mode, month=eff_month)
+    lb = lb_rows[0] if lb_rows else {}
+
+    return {
+        "employee": {
+            "id": emp.id,
+            "employee_code": emp.employee_code,
+            "name": emp.name,
+            "designation": emp.designation or "—",
+            "group_name": emp.group_name or "—",
+            "location": emp.location or "—",
+            "mobile": emp.mobile or "—",
+            "date_of_joining": emp.date_of_joining.isoformat() if emp.date_of_joining else None,
+            "weekly_off_day": getattr(emp, "weekly_off_day", None) or "Sunday",
+            "category": cat.name if cat else (emp.hr_department or "head_office"),
+        },
+        "summary": summary,
+        "leave_balance": {
+            "paid_leave": {
+                "opening_balance": lb.get("pl_opening_balance", 0),
+                "total_earned": lb.get("pl_earned", 0),
+                "total_used": lb.get("pl_used", 0),
+                "adjustments": lb.get("pl_adjustments", 0),
+                "available_balance": max(0.0, float(lb.get("pl_remaining", 0) or 0)),
+            },
+            "casual_leave": {
+                "total_earned": lb.get("ccl_earned", 0),
+                "total_used": lb.get("ccl_used", 0),
+                "adjustments": lb.get("ccl_adjustments", 0),
+                "remaining_balance": max(0.0, float(lb.get("ccl_remaining", 0) or 0)),
+            },
+        },
+        "records": day_wise,
     }
 
 
@@ -4560,6 +4992,7 @@ def export_attendance_report(
         group_name=group_name,
         location=location,
         dept=dept,
+        user=current_user,
     )
     out_of, rows = _build_attendance_report_rows(
         db, mode=norm_mode, year=year, month=eff_month, employees=employees

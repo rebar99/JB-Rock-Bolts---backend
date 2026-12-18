@@ -983,6 +983,9 @@ async def lifespan(app: FastAPI):
                     ("short_closed_by", "VARCHAR(100) NULL"),
                     ("short_closed_reason", "TEXT NULL"),
                     ("bill_file_url", "VARCHAR(500) NULL"),
+                    ("completion_periods", "VARCHAR(200) NULL"),
+                    ("quotation_ref", "VARCHAR(200) NULL"),
+                    ("scope", "TEXT NULL"),
                 ]:
                     if col_name not in wo_cols:
                         conn.execute(text(f"ALTER TABLE store_work_orders ADD COLUMN {col_name} {col_def}"))
@@ -1010,6 +1013,9 @@ async def lifespan(app: FastAPI):
                 if "hr_department_access" not in user_cols:
                     conn.execute(text("ALTER TABLE users ADD COLUMN hr_department_access VARCHAR(30) NOT NULL DEFAULT 'head_office'"))
                     logger.info("[Migration] Added users.hr_department_access")
+                if "hr_category_access" not in user_cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN hr_category_access TEXT NULL"))
+                    logger.info("[Migration] Added users.hr_category_access")
             except Exception as e:
                 logger.warning(f"[Migration] users.hr_department_access skipped: {e}")
 

@@ -173,40 +173,103 @@ def require_admin_for_write(
 VALID_HR_DEPARTMENTS = ("head_office", "site")
 
 
-def user_hr_department_access(user: Optional[User]) -> str:
+def user_hr_category_access(user: Optional[User]) -> list[str]:
+    """Return list of allowed HR category codes for user (or ['all'] for full access)."""
+    import json
     if not user:
-        return "head_office"
+        return ["head_office"]
     if getattr(user, "is_super_admin", False):
-        return "both"
+        return ["all"]
+    raw_json = getattr(user, "hr_category_access", None)
+    if raw_json and str(raw_json).strip():
+        try:
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, list):
+                cleaned = [str(x).strip().lower() for x in parsed if str(x).strip()]
+                if cleaned:
+                    return ["all"] if "all" in cleaned else list(dict.fromkeys(cleaned))
+        except Exception:
+            pass
     val = (getattr(user, "hr_department_access", None) or "head_office").strip().lower()
-    return val if val in ("head_office", "site", "both") else "head_office"
+    if val == "both":
+        return ["all"]
+    if val == "site":
+        return ["site"]
+    return ["head_office"]
 
 
-def resolve_hr_department(user: User, requested_dept: Optional[str] = None) -> str:
-    allowed = user_hr_department_access(user)
-    if requested_dept is not None and str(requested_dept).strip() != "":
-        dept = str(requested_dept).strip().lower()
-        if dept not in VALID_HR_DEPARTMENTS:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Invalid HR department. Must be 'head_office' or 'site'.",
-            )
-        if allowed != "both" and dept != allowed:
-            label = "Head Office Department" if dept == "head_office" else "Site Department"
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail=f"You do not have access to {label}.",
-            )
-        return dept
-    if allowed == "site":
+def user_hr_department_access(user: Optional[User]) -> str:
+    cats = user_hr_category_access(user)
+    if "all" in cats or len(cats) > 1:
+        return "both"
+    if cats == ["site"]:
         return "site"
     return "head_office"
+
+
+def user_hr_allowed_depts(user: Optional[User], db: Optional[Session] = None) -> tuple[bool, list[str]]:
+    """Return (has_all_access, allowed_active_category_codes)."""
+    all_codes = list(VALID_HR_DEPARTMENTS)
+    if db is not None:
+        from app.models.models import HREmployeeCategory
+        rows = (
+            db.query(HREmployeeCategory.code)
+            .filter(HREmployeeCategory.is_active == True)
+            .order_by(HREmployeeCategory.display_order.asc(), HREmployeeCategory.id.asc())
+            .all()
+        )
+        if rows:
+            all_codes = [r[0] for r in rows if r[0]]
+    cats = user_hr_category_access(user)
+    if getattr(user, "is_super_admin", False) or "all" in cats:
+        return True, all_codes
+    allowed = [c for c in all_codes if c in set(cats)]
+    if not allowed:
+        allowed = [all_codes[0]] if all_codes else ["head_office"]
+    return False, allowed
+
+
+def resolve_hr_department(
+    user: User,
+    requested_dept: Optional[str] = None,
+    db: Optional[Session] = None,
+) -> str:
+    has_all, allowed_codes = user_hr_allowed_depts(user, db)
+    all_codes = list(VALID_HR_DEPARTMENTS)
+    if db is not None:
+        from app.models.models import HREmployeeCategory
+        rows = db.query(HREmployeeCategory.code).filter(HREmployeeCategory.is_active == True).all()
+        if rows:
+            all_codes = [r[0] for r in rows if r[0]]
+
+    if requested_dept is not None and str(requested_dept).strip() != "":
+        dept = str(requested_dept).strip().lower()
+        if dept == "all":
+            if not (has_all or len(allowed_codes) > 1):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="You do not have access to all employee categories.",
+                )
+            return "all"
+        if dept not in set(all_codes):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid HR employee category: '{dept}'.",
+            )
+        if not has_all and dept not in set(allowed_codes):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="You do not have access to this HR employee category.",
+            )
+        return dept
+    return allowed_codes[0] if allowed_codes else "head_office"
 
 
 def get_hr_department(
     x_hr_department: Optional[str] = Header(None, alias="X-HR-Department"),
     department: Optional[str] = None,
     current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> str:
-    return resolve_hr_department(current_user, x_hr_department or department)
+    return resolve_hr_department(current_user, x_hr_department or department, db=db)
 

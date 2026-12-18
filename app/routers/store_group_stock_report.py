@@ -5,7 +5,7 @@ import re
 import struct
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
@@ -29,7 +29,7 @@ from app.routers.store_report_signatures import (
     load_signature_bytes_and_meta,
     signature_to_data_uri,
 )
-from app.routers.upload_helpers import make_excel_response
+from app.routers.upload_helpers import make_excel_response, read_upload_bytes, save_upload_bytes
 
 router = APIRouter(prefix="/api/store-purchase", tags=["Store Purchase Reports"])
 
@@ -94,7 +94,14 @@ def _load_daily_config(db: Session) -> dict:
         text("SELECT config_json, updated_by, updated_at FROM store_daily_report_config WHERE id = 1")
     ).fetchone()
     if not row:
-        return {"selected_groups": {}, "updated_by": None, "updated_at": None}
+        return {
+            "selected_groups": {},
+            "item_levels": {},
+            "daily_signatures": ["Stores Officer", "QC Engineer", "Factory Manager"],
+            "daily_signature_images": {},
+            "updated_by": None,
+            "updated_at": None,
+        }
     try:
         parsed = json.loads(row[0] or "{}")
     except Exception:
@@ -108,10 +115,19 @@ def _load_daily_config(db: Session) -> dict:
     daily_signatures = parsed.get("daily_signatures") if isinstance(parsed, dict) else None
     if not isinstance(daily_signatures, list):
         daily_signatures = ["Stores Officer", "QC Engineer", "Factory Manager"]
+    daily_sig_images = parsed.get("daily_signature_images") if isinstance(parsed, dict) else {}
+    if not isinstance(daily_sig_images, dict):
+        daily_sig_images = {}
+    cleaned_sig_images = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in daily_sig_images.items()
+        if str(k).strip() and str(v).strip()
+    }
     return {
         "selected_groups": selected,
         "item_levels": item_levels,
         "daily_signatures": [str(s).strip() for s in daily_signatures if str(s).strip()],
+        "daily_signature_images": cleaned_sig_images,
         "updated_by": row[1],
         "updated_at": row[2],
     }
@@ -142,6 +158,7 @@ def _build_daily_signatories_for_report(db: Session, cfg: dict) -> list[dict]:
         selected_desigs = ["Stores Officer", "QC Engineer", "Factory Manager"]
     if not selected_desigs:
         return []
+    daily_images = cfg.get("daily_signature_images") or {}
     ensure_default_signatories(db)
     db_sigs = (
         db.query(StoreReportSignatory)
@@ -155,7 +172,7 @@ def _build_daily_signatories_for_report(db: Session, cfg: dict) -> list[dict]:
         if not d_clean:
             continue
         matched = by_desig.get(d_clean.lower())
-        sig_url = matched.signature_url if matched else None
+        sig_url = daily_images.get(d_clean.lower()) or (matched.signature_url if matched else None)
         result.append(
             {
                 "id": matched.id if matched else -idx,
@@ -509,11 +526,57 @@ def get_daily_wise_config(
             "designation": s.designation,
             "employee_name": s.employee_name,
             "has_signature": bool(s.signature_url),
+            "signature_url": s.signature_url,
+            "signature_data_uri": signature_to_data_uri(s.signature_url) if s.signature_url else None,
         }
         for s in db_sigs
         if s.designation
     ]
+    daily_images = cfg.get("daily_signature_images") or {}
+    cfg["daily_signature_previews"] = {
+        k: {
+            "signature_url": v,
+            "signature_data_uri": signature_to_data_uri(v),
+        }
+        for k, v in daily_images.items()
+        if v
+    }
     return cfg
+
+
+def _save_daily_config_row(
+    db: Session,
+    user: User,
+    selected_groups: dict,
+    item_levels: dict,
+    daily_signatures: list[str],
+    daily_signature_images: dict[str, str],
+) -> tuple[str, str]:
+    now_iso = datetime.utcnow().isoformat()
+    updater = getattr(user, "name", None) or getattr(user, "email", None) or "Admin"
+    config_str = json.dumps({
+        "selected_groups": selected_groups,
+        "item_levels": item_levels,
+        "daily_signatures": daily_signatures,
+        "daily_signature_images": daily_signature_images,
+    })
+    existing = db.execute(text("SELECT id FROM store_daily_report_config WHERE id = 1")).fetchone()
+    if existing:
+        db.execute(
+            text(
+                "UPDATE store_daily_report_config SET config_json = :cfg, updated_by = :uby, updated_at = :uat WHERE id = 1"
+            ),
+            {"cfg": config_str, "uby": updater, "uat": now_iso},
+        )
+    else:
+        db.execute(
+            text(
+                "INSERT INTO store_daily_report_config (id, config_json, updated_by, updated_at) VALUES (1, :cfg, :uby, :uat)"
+            ),
+            {"cfg": config_str, "uby": updater, "uat": now_iso},
+        )
+    db.commit()
+    return updater, now_iso
 
 
 @router.put("/reports/daily-wise-config")
@@ -584,37 +647,80 @@ def update_daily_wise_config(
         if cleaned_sigs is None:
             cleaned_sigs = ["Stores Officer", "QC Engineer", "Factory Manager"]
 
-    now_iso = datetime.utcnow().isoformat()
-    updater = getattr(user, "name", None) or getattr(user, "email", None) or "Admin"
-    config_str = json.dumps({
-        "selected_groups": cleaned_groups,
-        "item_levels": cleaned_levels,
-        "daily_signatures": cleaned_sigs,
-    })
-
-    existing = db.execute(text("SELECT id FROM store_daily_report_config WHERE id = 1")).fetchone()
-    if existing:
-        db.execute(
-            text(
-                "UPDATE store_daily_report_config SET config_json = :cfg, updated_by = :uby, updated_at = :uat WHERE id = 1"
-            ),
-            {"cfg": config_str, "uby": updater, "uat": now_iso},
-        )
-    else:
-        db.execute(
-            text(
-                "INSERT INTO store_daily_report_config (id, config_json, updated_by, updated_at) VALUES (1, :cfg, :uby, :uat)"
-            ),
-            {"cfg": config_str, "uby": updater, "uat": now_iso},
-        )
-    db.commit()
+    daily_signature_images = current_cfg.get("daily_signature_images") or {}
+    updater, now_iso = _save_daily_config_row(
+        db, user, cleaned_groups, cleaned_levels, cleaned_sigs, daily_signature_images
+    )
     return {
         "selected_groups": cleaned_groups,
         "item_levels": cleaned_levels,
         "daily_signatures": cleaned_sigs,
+        "daily_signature_images": daily_signature_images,
         "updated_by": updater,
         "updated_at": now_iso,
     }
+
+
+@router.post("/reports/daily-wise-config/signature")
+async def upload_daily_wise_signature(
+    designation: str = Form(...),
+    file: UploadFile = File(...),
+    user: User = Depends(store_admin),
+    db: Session = Depends(get_db),
+):
+    if not getattr(user, "is_super_admin", False):
+        raise HTTPException(status_code=403, detail="Only Super Admin can upload Daily Wise Report signatures.")
+    d_clean = str(designation or "").strip()
+    if not d_clean:
+        raise HTTPException(status_code=422, detail="Designation is required.")
+
+    content_bytes = await read_upload_bytes(file)
+    file_url = save_upload_bytes(content_bytes, file.filename, "store-report-signatures")
+
+    current_cfg = _load_daily_config(db)
+    daily_signature_images = dict(current_cfg.get("daily_signature_images") or {})
+    daily_signature_images[d_clean.lower()] = file_url
+
+    _save_daily_config_row(
+        db,
+        user,
+        current_cfg.get("selected_groups") or {},
+        current_cfg.get("item_levels") or {},
+        current_cfg.get("daily_signatures") if current_cfg.get("daily_signatures") is not None else ["Stores Officer", "QC Engineer", "Factory Manager"],
+        daily_signature_images,
+    )
+    return {
+        "designation": d_clean,
+        "signature_url": file_url,
+        "signature_data_uri": signature_to_data_uri(file_url),
+    }
+
+
+@router.delete("/reports/daily-wise-config/signature")
+def delete_daily_wise_signature(
+    designation: str = Query(...),
+    user: User = Depends(store_admin),
+    db: Session = Depends(get_db),
+):
+    if not getattr(user, "is_super_admin", False):
+        raise HTTPException(status_code=403, detail="Only Super Admin can remove Daily Wise Report signatures.")
+    d_clean = str(designation or "").strip().lower()
+    if not d_clean:
+        raise HTTPException(status_code=422, detail="Designation is required.")
+
+    current_cfg = _load_daily_config(db)
+    daily_signature_images = dict(current_cfg.get("daily_signature_images") or {})
+    daily_signature_images.pop(d_clean, None)
+
+    _save_daily_config_row(
+        db,
+        user,
+        current_cfg.get("selected_groups") or {},
+        current_cfg.get("item_levels") or {},
+        current_cfg.get("daily_signatures") if current_cfg.get("daily_signatures") is not None else ["Stores Officer", "QC Engineer", "Factory Manager"],
+        daily_signature_images,
+    )
+    return {"designation": designation.strip(), "removed": True}
 
 
 @router.post("/reports/daily-wise-verify")

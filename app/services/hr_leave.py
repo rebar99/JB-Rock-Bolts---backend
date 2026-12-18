@@ -419,6 +419,70 @@ def sync_employee_leave_year(
                     else:
                         backfilled_ccl = True
 
+        # ── 3c. Reconcile orphan/duplicate Used transactions against HRAttendance ──
+        actual_by_type_date: dict[tuple[str, date], float] = {}
+        for row in att_rows:
+            if row.status not in ("PL", "L", "CCL", "HD", "HP"):
+                continue
+            ltype = normalize_leave_type(row.status)
+            if not ltype:
+                continue
+            dur = 0.5 if row.status in ("HD", "HP") else float(row.leave_duration if row.leave_duration is not None else 1.0)
+            if dur > 0:
+                k = (ltype, row.attendance_date)
+                actual_by_type_date[k] = round_leave(actual_by_type_date.get(k, 0.0) + dur)
+
+        yr_use_rev_txs = (
+            db.query(HRLeaveTransaction)
+            .filter(
+                HRLeaveTransaction.employee_id == employee_id,
+                HRLeaveTransaction.calendar_year == yr,
+                HRLeaveTransaction.transaction_type.in_(("Used", "Reversal")),
+            )
+            .all()
+        )
+        ledger_net_by_type_date: dict[tuple[str, date], float] = {}
+        for tx in yr_use_rev_txs:
+            if tx.transaction_type == "Used":
+                is_att_linked = (
+                    tx.attendance_record_id is not None
+                    or (tx.idempotency_key or "").startswith("ATT_USE:")
+                    or ("marked for" in (tx.remarks or ""))
+                )
+                if not is_att_linked:
+                    continue
+                k = (tx.leave_type, tx.transaction_date)
+                ledger_net_by_type_date[k] = round_leave(
+                    ledger_net_by_type_date.get(k, 0.0) + float(tx.deduction_days or 0.0)
+                )
+            elif tx.transaction_type == "Reversal":
+                k = (tx.leave_type, tx.transaction_date)
+                ledger_net_by_type_date[k] = round_leave(
+                    ledger_net_by_type_date.get(k, 0.0) - float(tx.credit_days or 0.0)
+                )
+
+        for (ltype, tdate), ledger_amt in ledger_net_by_type_date.items():
+            actual_amt = actual_by_type_date.get((ltype, tdate), 0.0)
+            excess = round_leave(ledger_amt - actual_amt)
+            if excess > 0:
+                added = _add_tx_if_absent(
+                    db,
+                    employee_id=employee_id,
+                    leave_type=ltype,
+                    calendar_year=yr,
+                    transaction_type="Reversal",
+                    transaction_date=tdate,
+                    credit_days=excess,
+                    remarks=f"Auto-reconciled {excess:g} {ltype} day(s) for {tdate.strftime('%d-%b-%Y')} (attendance updated/cleared)",
+                    idempotency_key=f"AUTO_RECONCILE_REV:{employee_id}:{ltype}:{tdate.isoformat()}:{ledger_amt:g}->{actual_amt:g}",
+                    created_by=actor,
+                )
+                if added:
+                    if ltype == "PL":
+                        backfilled_pl = True
+                    else:
+                        backfilled_ccl = True
+
         if backfilled_pl:
             pl_acc = recompute_account_from_ledger(db, employee_id, "PL", yr, eligible_days=total_eligible_yr)
         if backfilled_ccl:

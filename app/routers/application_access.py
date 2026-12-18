@@ -1,10 +1,11 @@
-from typing import Dict, List
+import json
+from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app.database import get_db
-from app.models.models import User, Application, ApplicationAccess, UserSession, POApprovalLevelApprover, POApproverPermission, StorePurchaseOrderApproval
-from app.utils.auth import get_current_user, require_super_admin
+from app.models.models import User, Application, ApplicationAccess, UserSession, POApprovalLevelApprover, POApproverPermission, StorePurchaseOrderApproval, HREmployeeCategory
+from app.utils.auth import get_current_user, require_super_admin, user_hr_category_access, user_hr_department_access
 
 router = APIRouter(prefix="/api/application-access", tags=["Application Access"])
 VALID_ROLES = {"user", "admin"}
@@ -24,6 +25,11 @@ class UserNameUpdate(BaseModel):
 class HRDepartmentAccessUpdate(BaseModel):
     hr_department_access: str
 
+
+class HRCategoryAccessUpdate(BaseModel):
+    categories: List[str]
+    hr_role: Optional[str] = None
+
 def access_map(user: User) -> Dict[str, str]:
     # Super Admin always has admin access to all applications
     if user.is_super_admin:
@@ -37,13 +43,11 @@ def access_map(user: User) -> Dict[str, str]:
 def serialize_user(user: User) -> dict:
     is_super = bool(user.is_super_admin)
     access = access_map(user)
-    hr_dept_raw = (getattr(user, "hr_department_access", None) or "head_office").strip().lower()
-    if hr_dept_raw not in ("head_office", "site", "both"):
-        hr_dept_raw = "head_office"
     return {"id": user.id, "name": user.name, "email": user.email,
             "is_active": user.is_active, "is_super_admin": is_super,
             "is_admin": is_super or access["marketing"] == "admin",
-            "hr_department_access": "both" if is_super else hr_dept_raw,
+            "hr_department_access": "both" if is_super else user_hr_department_access(user),
+            "hr_category_access": ["all"] if is_super else user_hr_category_access(user),
             "application_access": access, "created_at": user.created_at}
 
 @router.get("/me")
@@ -142,6 +146,68 @@ def update_hr_department_access(
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     user.hr_department_access = "both" if user.is_super_admin else val
+    user.hr_category_access = json.dumps(["all"] if (user.is_super_admin or val == "both") else [val])
+    db.commit()
+    db.refresh(user)
+    return serialize_user(user)
+
+
+@router.put("/users/{user_id}/hr-categories")
+def update_hr_category_access(
+    user_id: int,
+    payload: HRCategoryAccessUpdate,
+    actor: User = Depends(require_super_admin),
+    db: Session = Depends(get_db),
+):
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    valid_codes = {
+        r[0]
+        for r in db.query(HREmployeeCategory.code).filter(HREmployeeCategory.is_active == True).all()
+        if r[0]
+    } or {"head_office", "site"}
+
+    cleaned = [str(c).strip().lower() for c in (payload.categories or []) if str(c).strip()]
+    if "all" in cleaned:
+        final_cats = ["all"]
+    else:
+        final_cats = [c for c in dict.fromkeys(cleaned) if c in valid_codes]
+        if not final_cats:
+            raise HTTPException(status_code=422, detail="Select at least one HR category or 'all'.")
+
+    if user.is_super_admin:
+        user.hr_category_access = json.dumps(["all"])
+        user.hr_department_access = "both"
+    else:
+        user.hr_category_access = json.dumps(final_cats)
+        if "all" in final_cats or len(final_cats) > 1:
+            user.hr_department_access = "both"
+        elif final_cats == ["site"]:
+            user.hr_department_access = "site"
+        else:
+            user.hr_department_access = "head_office"
+
+        if payload.hr_role is not None:
+            role_val = payload.hr_role.strip().lower()
+            if role_val not in ("admin", "user", "none"):
+                raise HTTPException(status_code=422, detail="hr_role must be 'admin', 'user', or 'none'.")
+            hr_app = db.query(Application).filter(Application.code == "hr").first()
+            if hr_app:
+                existing_acc = db.query(ApplicationAccess).filter(
+                    ApplicationAccess.user_id == user.id,
+                    ApplicationAccess.application_id == hr_app.id,
+                ).first()
+                if role_val == "none":
+                    if existing_acc:
+                        db.delete(existing_acc)
+                else:
+                    if existing_acc:
+                        existing_acc.role = role_val
+                    else:
+                        db.add(ApplicationAccess(user_id=user.id, application_id=hr_app.id, role=role_val))
+
     db.commit()
     db.refresh(user)
     return serialize_user(user)

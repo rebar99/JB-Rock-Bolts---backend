@@ -54,12 +54,15 @@ class WorkOrderPayload(BaseModel):
     vendor_contact: str | None = None
     vendor_address: str | None = None
     vendor_gst: str | None = "N/A"
+    quotation_ref: str | None = None
     hydra_capacity: str | None = None
     vehicle_reg_no: str | None = None
     operator_name: str | None = None
+    scope: str | None = None
     work_location: str | None = None
     work_start_date: date | None = None
     completion_date: date | None = None
+    completion_periods: str | None = None
     payment_terms: str | None = "Monthly"
     gst_rate: float = Field(default=0, ge=0, le=100)
     freight_charges: float = Field(default=0, ge=0)
@@ -240,12 +243,15 @@ def _serialize_wo(wo: StoreWorkOrder, db: Session) -> dict:
         "vendor_contact": wo.vendor_contact,
         "vendor_address": wo.vendor_address,
         "vendor_gst": wo.vendor_gst,
+        "quotation_ref": getattr(wo, "quotation_ref", None),
         "hydra_capacity": wo.hydra_capacity,
         "vehicle_reg_no": wo.vehicle_reg_no,
         "operator_name": wo.operator_name,
+        "scope": getattr(wo, "scope", None),
         "work_location": wo.work_location,
         "work_start_date": wo.work_start_date.isoformat() if wo.work_start_date else None,
         "completion_date": wo.completion_date.isoformat() if wo.completion_date else None,
+        "completion_periods": getattr(wo, "completion_periods", None),
         "payment_terms": wo.payment_terms,
         "basic_amount": wo.basic_amount,
         "gst_rate": wo.gst_rate,
@@ -731,12 +737,15 @@ def create_work_order(payload: WorkOrderPayload, user: User = Depends(store_admi
         vendor_contact=(payload.vendor_contact or "").strip() or None,
         vendor_address=(payload.vendor_address or "").strip() or None,
         vendor_gst=(payload.vendor_gst or "N/A").strip(),
+        quotation_ref=(payload.quotation_ref or "").strip() or None,
         hydra_capacity=(payload.hydra_capacity or "").strip() or None,
         vehicle_reg_no=(payload.vehicle_reg_no or "").strip() or None,
         operator_name=(payload.operator_name or "").strip() or None,
+        scope=(payload.scope or "").strip() or None,
         work_location=(payload.work_location or "").strip() or None,
         work_start_date=payload.work_start_date,
         completion_date=payload.completion_date,
+        completion_periods=(payload.completion_periods or "").strip() or None,
         payment_terms=(payload.payment_terms or "").strip() or None,
         basic_amount=basic_amount,
         gst_rate=payload.gst_rate or 0,
@@ -799,12 +808,15 @@ def update_work_order(wo_id: int, payload: WorkOrderPayload, user: User = Depend
     wo.vendor_contact = (payload.vendor_contact or "").strip() or None
     wo.vendor_address = (payload.vendor_address or "").strip() or None
     wo.vendor_gst = (payload.vendor_gst or "N/A").strip()
+    wo.quotation_ref = (payload.quotation_ref or "").strip() or None
     wo.hydra_capacity = (payload.hydra_capacity or "").strip() or None
     wo.vehicle_reg_no = (payload.vehicle_reg_no or "").strip() or None
     wo.operator_name = (payload.operator_name or "").strip() or None
+    wo.scope = (payload.scope or "").strip() or None
     wo.work_location = (payload.work_location or "").strip() or None
     wo.work_start_date = payload.work_start_date
     wo.completion_date = payload.completion_date
+    wo.completion_periods = (payload.completion_periods or "").strip() or None
     wo.payment_terms = (payload.payment_terms or "").strip() or None
     wo.basic_amount = basic_amount
     wo.gst_rate = payload.gst_rate or 0

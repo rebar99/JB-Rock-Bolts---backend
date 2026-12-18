@@ -18,12 +18,21 @@ from app.models.models import (
     WorkOrderSaleItem, WorkOrderSaleActivity, WorkOrderSaleDispatch,
     WorkOrderSaleDispatchItem, CreditNote, CreditNoteItem, UserSession, CompanyAddress,
     POApprovalLevel, POApprovalLevelApprover, POApproverPermission,
+    POPreparedByConfig, POPreparedBySignature, StorePOSequenceConfig,
+    StoreGroupUnitConversionConfig, StorePONotification,
     StoreVendor, StorePOItemMasterItem, StorePOItemMasterSize, StoreUOMOption,
     StorePurchaseItem, StorePurchaseStockItem, StorePurchaseStockTransaction,
     StorePurchaseStockTransfer, StorePurchaseOrder, StorePurchaseOrderDetail,
     StorePurchaseOrderLine, StorePurchaseOrderApproval, StorePurchaseOrderActivity,
     StorePurchaseMaterialReceipt, StorePurchaseMaterialReceiptLine,
-    HREmployee, HRGroup, HRLocation, HRAttendance, HRAttendanceClose, HRAttendanceTrackedEmployee, HRSalaryConfig, HRSalary, HRSalaryAudit
+    StoreWorkOrder, StoreWorkOrderLine, WOApprovalLevel, WOApprovalLevelApprover,
+    WOPreparedBySignature, StoreWOSequenceConfig, StoreWorkOrderApproval, StoreWorkOrderActivity,
+    StoreReportSignatory, StoreReportMonthlyVerification,
+    StoreReportVerificationDateConfig, StoreReportVerificationDateAudit,
+    HREmployeeCategory, HREmployee, HRGroup, HRLocation, HRAttendance, HRAttendanceClose,
+    HRAttendanceTrackedEmployee, HRSalaryConfig, HRSalary, HRSalaryAudit,
+    HREmployeeLeaveAccount, HRLeaveTransaction,
+    DataVerificationPermission, DataVerificationRecord,
 )
 
 router = APIRouter(prefix="/api/system", tags=["System"])
@@ -38,15 +47,35 @@ STORE_MODELS = [
     StorePOItemMasterSize,
     StorePurchaseItem,
     StorePurchaseStockItem,
+    POApprovalLevel,
+    POApprovalLevelApprover,
+    POApproverPermission,
+    POPreparedByConfig,
+    POPreparedBySignature,
+    StorePOSequenceConfig,
+    StoreGroupUnitConversionConfig,
     StorePurchaseOrder,
     StorePurchaseOrderDetail,
     StorePurchaseOrderLine,
     StorePurchaseOrderApproval,
     StorePurchaseOrderActivity,
+    StorePONotification,
     StorePurchaseMaterialReceipt,
     StorePurchaseMaterialReceiptLine,
     StorePurchaseStockTransaction,
     StorePurchaseStockTransfer,
+    WOApprovalLevel,
+    WOApprovalLevelApprover,
+    WOPreparedBySignature,
+    StoreWOSequenceConfig,
+    StoreWorkOrder,
+    StoreWorkOrderLine,
+    StoreWorkOrderApproval,
+    StoreWorkOrderActivity,
+    StoreReportSignatory,
+    StoreReportMonthlyVerification,
+    StoreReportVerificationDateConfig,
+    StoreReportVerificationDateAudit,
 ]
 
 MARKETING_MODELS = [
@@ -82,6 +111,7 @@ MARKETING_MODELS = [
 ]
 
 HR_MODELS = [
+    HREmployeeCategory,
     HRGroup,
     HRLocation,
     HREmployee,
@@ -91,18 +121,22 @@ HR_MODELS = [
     HRAttendance,
     HRSalary,
     HRSalaryAudit,
+    HREmployeeLeaveAccount,
+    HRLeaveTransaction,
 ]
 
-MODELS = [
+MODELS = list(dict.fromkeys([
     Application,
     User,
     ApplicationAccess,
     *MARKETING_MODELS,
     *STORE_MODELS,
     *HR_MODELS,
+    DataVerificationPermission,
+    DataVerificationRecord,
     SystemLog,
     UserSession
-]
+]))
 
 class JSONEncoder(json.JSONEncoder):
     def default(self, obj):
@@ -264,6 +298,11 @@ async def import_database(
             'po_approval_levels': ['name'],
             'po_approval_level_approvers': ['level_id', 'user_id'],
             'po_approver_permissions': ['user_id'],
+            'po_prepared_by_config': ['user_id'],
+            'po_prepared_by_signatures': ['user_id'],
+            'store_po_sequence_config': ['company'],
+            'store_group_unit_conversion_configs': ['group_name'],
+            'store_po_notifications': ['user_id', 'order_id', 'title', 'created_at'],
             'store_vendors': ['vendor_name'],
             'store_po_item_master': ['name'],
             'store_po_item_master_sizes': ['item_id', 'size'],
@@ -279,12 +318,32 @@ async def import_database(
             'store_purchase_material_receipt_lines': ['receipt_id', 'line_number'],
             'store_purchase_stock_transactions': ['receipt_line_id'],
             'store_purchase_stock_transfers': ['item_id', 'quantity', 'from_location', 'to_location', 'transfer_date'],
-            'hr_employees': ['employee_code'],
+            'store_work_orders': ['order_number'],
+            'store_work_order_lines': ['work_order_id', 'line_number'],
+            'wo_approval_levels': ['name'],
+            'wo_approval_level_approvers': ['level_id', 'user_id'],
+            'wo_prepared_by_signatures': ['user_id'],
+            'store_wo_sequence_config': ['company'],
+            'store_work_order_approvals': ['work_order_id', 'level_id', 'approver_id'],
+            'store_work_order_activities': ['work_order_id', 'action', 'created_at'],
+            'store_report_signatories': ['user_id'],
+            'store_report_monthly_verifications': ['month_key', 'user_id'],
+            'store_report_verification_date_config': ['start_day', 'end_day'],
+            'store_report_verification_date_audit': ['admin_user_id', 'changed_at'],
+            'hr_employee_categories': ['code'],
+            'hr_groups': ['name', 'hr_department'],
+            'hr_locations': ['name', 'hr_department'],
+            'hr_employees': ['employee_code', 'hr_department'],
             'hr_attendance': ['employee_id', 'attendance_date'],
-            'hr_attendance_close': ['month', 'year'],
-            'hr_salary_config': ['config_key'],
+            'hr_attendance_close': ['month', 'year', 'hr_department'],
+            'hr_attendance_tracked_employees': ['employee_id'],
+            'hr_salary_config': ['config_key', 'hr_department'],
             'hr_salaries': ['employee_id', 'month', 'year'],
             'hr_salary_audit': ['salary_id', 'action', 'new_status'],
+            'hr_employee_leave_accounts': ['employee_id', 'leave_type', 'calendar_year'],
+            'hr_leave_transactions': ['idempotency_key'],
+            'data_verification_permissions': ['user_id'],
+            'data_verification_records': ['scope', 'verified_by_user_id', 'verified_at'],
         }
 
         records_inserted = 0
@@ -403,6 +462,10 @@ async def import_database(
                         if old_fk_val is not None:
                             if target_table in id_map and old_fk_val in id_map[target_table]:
                                 row[fk_col] = id_map[target_table][old_fk_val]
+                    if table_name == 'hr_leave_transactions' and row.get('attendance_record_id') is not None:
+                        old_att_id = row.get('attendance_record_id')
+                        if old_att_id in id_map.get('hr_attendance', {}):
+                            row['attendance_record_id'] = id_map['hr_attendance'][old_att_id]
 
                 # B. Validate Foreign Keys against existing database and newly inserted parent records
                 skip_invalid_fk = False
@@ -460,6 +523,11 @@ async def import_database(
                             row_unique_cols = ['receipt_line_id']
                         else:
                             row_unique_cols = ['item_id', 'transaction_type', 'quantity', 'transaction_date', 'reference_no']
+                    elif table_name == 'hr_leave_transactions':
+                        if row.get('idempotency_key') is not None:
+                            row_unique_cols = ['idempotency_key']
+                        else:
+                            row_unique_cols = ['employee_id', 'leave_type', 'calendar_year', 'transaction_type', 'transaction_date', 'credit_days', 'deduction_days']
 
                     if row_unique_cols and not belongs_to_new_parent:
                         filters = {}

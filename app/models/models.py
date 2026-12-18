@@ -38,6 +38,7 @@ class User(Base):
     # rights live in application_access and must never be inferred globally.
     is_super_admin = Column(Boolean, default=False, nullable=False)
     hr_department_access = Column(String(30), nullable=False, default="head_office", server_default="head_office")
+    hr_category_access = Column(Text, nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -480,14 +481,17 @@ class StoreWorkOrder(Base):
     vendor_contact = Column(String(200), nullable=True)
     vendor_address = Column(Text, nullable=True)
     vendor_gst = Column(String(50), nullable=True)
+    quotation_ref = Column(String(200), nullable=True)
 
     # 2. Hydra / Machine & Work Details
     hydra_capacity = Column(String(150), nullable=True)
     vehicle_reg_no = Column(String(150), nullable=True)
     operator_name = Column(String(200), nullable=True)
+    scope = Column(Text, nullable=True)
     work_location = Column(Text, nullable=True)
     work_start_date = Column(Date, nullable=True)
     completion_date = Column(Date, nullable=True)
+    completion_periods = Column(String(200), nullable=True)
     payment_terms = Column(String(300), nullable=True)
 
     # 3. Totals
@@ -1654,6 +1658,18 @@ class StoreVendor(Base):
 # ─────────────────────────────────────────────────────────────────────────────
 # HR Department Models
 # ─────────────────────────────────────────────────────────────────────────────
+
+class HREmployeeCategory(Base):
+    __tablename__ = "hr_employee_categories"
+    id = Column(Integer, primary_key=True, index=True)
+    code = Column(String(30), nullable=False, unique=True, index=True)
+    name = Column(String(100), nullable=False)
+    display_order = Column(Integer, nullable=False, default=0)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
 
 class HRGroup(Base):
     __tablename__ = "hr_groups"
