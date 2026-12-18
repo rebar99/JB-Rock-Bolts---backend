@@ -4032,6 +4032,7 @@ def salary_slip(sal_id: int, db: Session = Depends(get_db), current_user: User =
             "payment_date": s.payment_date.isoformat() if s.payment_date else None,
             "payment_mode": s.payment_mode,
             "transaction_ref": s.transaction_ref,
+            "payment_proof_url": s.payment_proof_url,
             "remarks": s.remarks,
         }
     }
