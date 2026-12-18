@@ -1016,6 +1016,9 @@ async def lifespan(app: FastAPI):
                 if "hr_category_access" not in user_cols:
                     conn.execute(text("ALTER TABLE users ADD COLUMN hr_category_access TEXT NULL"))
                     logger.info("[Migration] Added users.hr_category_access")
+                if "hr_can_manage_masters" not in user_cols:
+                    conn.execute(text("ALTER TABLE users ADD COLUMN hr_can_manage_masters BOOLEAN NOT NULL DEFAULT 0"))
+                    logger.info("[Migration] Added users.hr_can_manage_masters")
             except Exception as e:
                 logger.warning(f"[Migration] users.hr_department_access skipped: {e}")
 
@@ -1054,6 +1057,49 @@ async def lifespan(app: FastAPI):
                         logger.info(f"[Migration] Added {tbl_name}.{new_uq}")
                 except Exception as e:
                     logger.warning(f"[Migration] {tbl_name} constraint migration skipped: {e}")
+
+            # Transfer Re-Bar Sites employees from head_office (Rebar Plant) to site (Rebar Sites)
+            try:
+                if inspect(conn).has_table("hr_employees"):
+                    res = conn.execute(text("""
+                        UPDATE hr_employees e
+                        SET e.hr_department = 'site'
+                        WHERE e.hr_department = 'head_office'
+                          AND LOWER(TRIM(COALESCE(e.group_name, ''))) IN ('re-bar sites', 'rebar sites')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM (SELECT employee_code FROM hr_employees WHERE hr_department = 'site') s
+                              WHERE s.employee_code = e.employee_code
+                          )
+                    """))
+                    if res.rowcount:
+                        logger.info(f"[Migration] Transferred {res.rowcount} Re-Bar Sites employee(s) to site")
+                    if inspect(conn).has_table("hr_groups"):
+                        conn.execute(text("""
+                            INSERT INTO hr_groups (name, hr_department, created_by)
+                            SELECT 'Re-Bar Sites', 'site', 'System'
+                            FROM DUAL
+                            WHERE NOT EXISTS (
+                                SELECT 1 FROM hr_groups WHERE hr_department = 'site' AND LOWER(TRIM(name)) = 're-bar sites'
+                            )
+                        """))
+                    if inspect(conn).has_table("hr_locations"):
+                        existing_site_locs = {
+                            (r[0] or "").strip().lower()
+                            for r in conn.execute(text("SELECT name FROM hr_locations WHERE hr_department = 'site'")).fetchall()
+                        }
+                        site_emp_locs = [
+                            (r[0] or "").strip()
+                            for r in conn.execute(text("SELECT DISTINCT location FROM hr_employees WHERE hr_department = 'site' AND TRIM(COALESCE(location, '')) <> ''")).fetchall()
+                        ]
+                        for loc_name in site_emp_locs:
+                            if loc_name and loc_name.lower() not in existing_site_locs:
+                                conn.execute(
+                                    text("INSERT INTO hr_locations (name, hr_department, created_by) VALUES (:nm, 'site', 'System')"),
+                                    {"nm": loc_name},
+                                )
+                                existing_site_locs.add(loc_name.lower())
+            except Exception as e:
+                logger.warning(f"[Migration] Re-Bar Sites employee transfer skipped: {e}")
     except Exception:
         logger.exception("Could not ensure store PO freight GST schema; API startup aborted.")
         raise

@@ -39,6 +39,7 @@ class User(Base):
     is_super_admin = Column(Boolean, default=False, nullable=False)
     hr_department_access = Column(String(30), nullable=False, default="head_office", server_default="head_office")
     hr_category_access = Column(Text, nullable=True)
+    hr_can_manage_masters = Column(Boolean, default=False, nullable=False, server_default="0")
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -1097,6 +1098,22 @@ class Sale(Base):
     def freight_gst_amount(self) -> float:
         if (self.freight_gst_type or "").strip() == "With GST" and (self.freight or 0) > 0:
             return round(float(self.freight or 0) * self.effective_freight_gst_rate / 100, 2)
+        return 0.0
+
+    @property
+    def effective_discounting_gst_rate(self) -> float:
+        if (self.discounting_gst_type or "").strip() != "With GST":
+            return 0.0
+        if self.items:
+            for item in self.items:
+                if (item.gst_rate or 0) > 0:
+                    return float(item.gst_rate)
+        return 18.0
+
+    @property
+    def discounting_gst_amount(self) -> float:
+        if (self.discounting_gst_type or "").strip() == "With GST" and (self.discounting_charges or 0) > 0:
+            return round(float(self.discounting_charges or 0) * self.effective_discounting_gst_rate / 100, 2)
         return 0.0
 
     @property

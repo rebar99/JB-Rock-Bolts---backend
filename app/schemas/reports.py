@@ -23,6 +23,7 @@ class ReportRow(BaseModel):
     subtotal: float = 0
     gst_amount: float = 0
     freight: float = 0
+    discounting_charges: float = 0
     original_amount: float = 0
     credit_note_amount: float = 0
     credit_note_numbers: Optional[str] = None

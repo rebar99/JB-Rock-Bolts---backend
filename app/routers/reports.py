@@ -712,8 +712,10 @@ def get_report(
         # Sales Report can never disagree with the Sales page over GST.
         taxable_amount, item_gst = compute_sale_taxable_and_gst(s.items)
         freight_gst = float(getattr(s, 'freight_gst_amount', 0.0) or 0.0)
-        total_gst = round(item_gst + freight_gst, 2)
-        gross_price = compute_sale_grand_total(taxable_amount, total_gst, float(s.freight or 0))
+        discounting_charges = float(getattr(s, 'discounting_charges', 0.0) or 0.0)
+        discounting_gst = float(getattr(s, 'discounting_gst_amount', 0.0) or 0.0)
+        total_gst = round(item_gst + freight_gst + discounting_gst, 2)
+        gross_price = compute_sale_grand_total(taxable_amount, total_gst, float(s.freight or 0), discounting_charges)
 
         # Net price = invoice amount minus any active credit notes against it
         cn_amount = cn_by_sale.get(s.id, 0.0)
@@ -733,6 +735,7 @@ def get_report(
             subtotal=taxable_amount,
             gst_amount=total_gst,
             freight=float(s.freight or 0),
+            discounting_charges=discounting_charges,
             original_amount=gross_price,
             credit_note_amount=cn_amount,
             credit_note_numbers=", ".join(cn_nums_by_sale.get(s.id, [])) or None,
@@ -885,10 +888,12 @@ def get_pending_pos_report(db: Session = Depends(get_db)):
                     
             s_taxable, s_item_gst = compute_sale_taxable_and_gst(s.items)
             s_freight_gst = float(getattr(s, 'freight_gst_amount', 0.0) or 0.0)
-            s_gst = round(s_item_gst + s_freight_gst, 2)
+            s_disc_charges = float(getattr(s, 'discounting_charges', 0.0) or 0.0)
+            s_disc_gst = float(getattr(s, 'discounting_gst_amount', 0.0) or 0.0)
+            s_gst = round(s_item_gst + s_freight_gst + s_disc_gst, 2)
             delivered_sub += s_taxable
             delivered_gst_amt += s_gst
-            delivered_payment += compute_sale_grand_total(s_taxable, s_gst, float(s.freight or 0))
+            delivered_payment += compute_sale_grand_total(s_taxable, s_gst, float(s.freight or 0), s_disc_charges)
             
         invoice_str = ", ".join(sorted(invoice_numbers)) if invoice_numbers else "—"
 
@@ -1000,8 +1005,10 @@ def get_po_fulfillment_summary(po_id: int, db: Session = Depends(get_db)):
             continue
         s_taxable, s_item_gst = compute_sale_taxable_and_gst(s.items)
         s_freight_gst = float(getattr(s, 'freight_gst_amount', 0.0) or 0.0)
-        s_gst = round(s_item_gst + s_freight_gst, 2)
-        invoice_amount = compute_sale_grand_total(s_taxable, s_gst, float(s.freight or 0))
+        s_disc_charges = float(getattr(s, 'discounting_charges', 0.0) or 0.0)
+        s_disc_gst = float(getattr(s, 'discounting_gst_amount', 0.0) or 0.0)
+        s_gst = round(s_item_gst + s_freight_gst + s_disc_gst, 2)
+        invoice_amount = compute_sale_grand_total(s_taxable, s_gst, float(s.freight or 0), s_disc_charges)
 
         payment_status = s.payment_status.value if hasattr(s.payment_status, "value") else str(s.payment_status)
         if payment_status == "Paid":

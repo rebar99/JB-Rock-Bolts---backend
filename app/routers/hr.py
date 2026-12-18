@@ -848,7 +848,16 @@ def _require_hr_admin(current_user: User, db: Session):
         or application_role(current_user, db, "hr") == "admin"
     )
     if not is_admin:
-        raise HTTPException(403, "Only HR Admin or Super Admin can manage Group Names and Locations.")
+        raise HTTPException(403, "Only HR Admin or Super Admin can perform this action.")
+
+
+def _require_hr_master_manager(current_user: User, db: Session):
+    allowed = bool(
+        getattr(current_user, "is_super_admin", False)
+        or getattr(current_user, "hr_can_manage_masters", False)
+    )
+    if not allowed:
+        raise HTTPException(403, "You do not have permission to manage Group Names and Locations.")
 
 
 @router.get("/groups")
@@ -880,7 +889,7 @@ def create_hr_group(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    _require_hr_admin(current_user, db)
+    _require_hr_master_manager(current_user, db)
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "Group Name cannot be empty.")
@@ -916,7 +925,7 @@ def update_hr_group(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    _require_hr_admin(current_user, db)
+    _require_hr_master_manager(current_user, db)
     grp = db.get(HRGroup, group_id)
     if not grp or (grp.hr_department or "head_office") != dept:
         raise HTTPException(404, "Group Name not found.")
@@ -971,7 +980,7 @@ def delete_hr_group(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    _require_hr_admin(current_user, db)
+    _require_hr_master_manager(current_user, db)
     grp = db.get(HRGroup, group_id)
     if not grp or (grp.hr_department or "head_office") != dept:
         raise HTTPException(404, "Group Name not found.")
@@ -1057,7 +1066,7 @@ def create_hr_location(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    _require_hr_admin(current_user, db)
+    _require_hr_master_manager(current_user, db)
     name = (payload.name or "").strip()
     if not name:
         raise HTTPException(400, "Location cannot be empty.")
@@ -1093,7 +1102,7 @@ def update_hr_location(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    _require_hr_admin(current_user, db)
+    _require_hr_master_manager(current_user, db)
     loc = db.get(HRLocation, location_id)
     if not loc or (loc.hr_department or "head_office") != dept:
         raise HTTPException(404, "Location not found.")
@@ -1148,7 +1157,7 @@ def delete_hr_location(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    _require_hr_admin(current_user, db)
+    _require_hr_master_manager(current_user, db)
     loc = db.get(HRLocation, location_id)
     if not loc or (loc.hr_department or "head_office") != dept:
         raise HTTPException(404, "Location not found.")

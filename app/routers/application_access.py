@@ -29,6 +29,7 @@ class HRDepartmentAccessUpdate(BaseModel):
 class HRCategoryAccessUpdate(BaseModel):
     categories: List[str]
     hr_role: Optional[str] = None
+    hr_can_manage_masters: Optional[bool] = None
 
 def access_map(user: User) -> Dict[str, str]:
     # Super Admin always has admin access to all applications
@@ -48,6 +49,7 @@ def serialize_user(user: User) -> dict:
             "is_admin": is_super or access["marketing"] == "admin",
             "hr_department_access": "both" if is_super else user_hr_department_access(user),
             "hr_category_access": ["all"] if is_super else user_hr_category_access(user),
+            "hr_can_manage_masters": bool(is_super or getattr(user, "hr_can_manage_masters", False)),
             "application_access": access, "created_at": user.created_at}
 
 @router.get("/me")
@@ -207,6 +209,9 @@ def update_hr_category_access(
                         existing_acc.role = role_val
                     else:
                         db.add(ApplicationAccess(user_id=user.id, application_id=hr_app.id, role=role_val))
+
+        if payload.hr_can_manage_masters is not None:
+            user.hr_can_manage_masters = bool(payload.hr_can_manage_masters)
 
     db.commit()
     db.refresh(user)
