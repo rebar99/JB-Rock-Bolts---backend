@@ -176,11 +176,13 @@ def get_stats(gst: int = 1, db: Session = Depends(get_db)):
     for s in all_sales:
         taxable_amount, item_gst = compute_sale_taxable_and_gst(s.items)
         freight_gst = float(getattr(s, 'freight_gst_amount', 0.0) or 0.0)
-        gst_amount = round(item_gst + freight_gst, 2)
+        discounting_charges = float(getattr(s, 'discounting_charges', 0.0) or 0.0)
+        discounting_gst = float(getattr(s, 'discounting_gst_amount', 0.0) or 0.0)
+        gst_amount = round(item_gst + freight_gst + discounting_gst, 2)
         if gst == 1:
-            po_revenue += compute_sale_grand_total(taxable_amount, gst_amount, float(s.freight or 0))
+            po_revenue += compute_sale_grand_total(taxable_amount, gst_amount, float(s.freight or 0), discounting_charges)
         else:
-            po_revenue += taxable_amount + float(s.freight or 0)
+            po_revenue += taxable_amount + float(s.freight or 0) + discounting_charges
 
     # ── Work Order Sales revenue ─────────────────────────────────────────────
     # Uses the EXACT same formula as the WO Sales Report
@@ -410,7 +412,7 @@ def get_charts(year: int = None, month: int = None, gst: int = 1, db: Session = 
     monthly_freight = (
         db.query(
             func.date_format(Sale.created_at, "%b %Y").label("month"),
-            func.sum(Sale.freight).label("freight_total")
+            func.sum(Sale.freight + func.coalesce(Sale.discounting_charges, 0)).label("freight_total")
         )
         .filter(Sale.is_deleted == False)
         .group_by(func.date_format(Sale.created_at, "%b %Y"))
@@ -446,14 +448,16 @@ def get_recent_sales(limit: int = 6, gst: int = 1, db: Session = Depends(get_db)
     )
     res = []
     for r in rows:
-        # Calculate price from items + freight
+        # Calculate price from items + freight + discounting charges
+        discounting_charges = float(getattr(r, 'discounting_charges', 0.0) or 0.0)
         if gst == 1:
             freight_gst = float(getattr(r, 'freight_gst_amount', 0.0) or 0.0)
-            items_sum = sum((float(it.subtotal or 0) + float(it.gst_amount or 0)) for it in r.items) + freight_gst
+            discounting_gst = float(getattr(r, 'discounting_gst_amount', 0.0) or 0.0)
+            items_sum = sum((float(it.subtotal or 0) + float(it.gst_amount or 0)) for it in r.items) + freight_gst + discounting_gst
         else:
             items_sum = sum(float(it.subtotal or 0) for it in r.items)
             
-        calc_price = items_sum + float(cast(Any, r.freight) or 0)
+        calc_price = round(items_sum + float(cast(Any, r.freight) or 0) + discounting_charges, 2)
         
         # Delivery status logic: must have enough challans for all dispatch events
         challan_url = r.delivery_challan_url or ""
