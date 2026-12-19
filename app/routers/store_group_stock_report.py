@@ -97,6 +97,7 @@ def _load_daily_config(db: Session) -> dict:
         return {
             "selected_groups": {},
             "item_levels": {},
+            "item_stock_types": {},
             "daily_signatures": ["Stores Officer", "QC Engineer", "Factory Manager"],
             "daily_signature_images": {},
             "updated_by": None,
@@ -112,6 +113,13 @@ def _load_daily_config(db: Session) -> dict:
     item_levels = parsed.get("item_levels") if isinstance(parsed, dict) else {}
     if not isinstance(item_levels, dict):
         item_levels = {}
+    raw_stock_types = parsed.get("item_stock_types") if isinstance(parsed, dict) else {}
+    item_stock_types = {}
+    if isinstance(raw_stock_types, dict):
+        for k, v in raw_stock_types.items():
+            k_clean = str(k or "").strip()
+            if k_clean:
+                item_stock_types[k_clean] = "non_stock" if str(v or "").strip().lower() == "non_stock" else "stock"
     daily_signatures = parsed.get("daily_signatures") if isinstance(parsed, dict) else None
     if not isinstance(daily_signatures, list):
         daily_signatures = ["Stores Officer", "QC Engineer", "Factory Manager"]
@@ -126,6 +134,7 @@ def _load_daily_config(db: Session) -> dict:
     return {
         "selected_groups": selected,
         "item_levels": item_levels,
+        "item_stock_types": item_stock_types,
         "daily_signatures": [str(s).strip() for s in daily_signatures if str(s).strip()],
         "daily_signature_images": cleaned_sig_images,
         "updated_by": row[1],
@@ -149,6 +158,7 @@ def _daily_allowed_map(db: Session) -> dict[str, set[str]]:
 class DailyWiseConfigPayload(BaseModel):
     selected_groups: Optional[dict[str, list[str]]] = None
     item_levels: Optional[dict[str, dict]] = None
+    item_stock_types: Optional[dict[str, str]] = None
     daily_signatures: Optional[list[str]] = None
 
 
@@ -293,6 +303,7 @@ def build_group_wise_stock_data(
     group_filter: Optional[str] = None,
     allowed_items_by_group: Optional[dict[str, set[str]]] = None,
     item_levels_map: Optional[dict[str, dict]] = None,
+    item_stock_types_map: Optional[dict[str, str]] = None,
 ) -> dict:
     today = date.today()
     d_from = date_from or today.replace(day=1)
@@ -449,12 +460,21 @@ def build_group_wise_stock_data(
             max_lvl = _clean_num(float(level_entry.get("max_level") or 0)) if isinstance(level_entry, dict) else 0.0
             qty_to_buy = _clean_num(float(level_entry.get("qty_to_buy") or 0)) if isinstance(level_entry, dict) else 0.0
 
+            stock_type_raw = None
+            if item_stock_types_map:
+                stock_type_raw = (
+                    item_stock_types_map.get(str(item.id))
+                    or item_stock_types_map.get(f"{g_key}::{item_name_clean.lower()}")
+                )
+            stock_type = "non_stock" if str(stock_type_raw or "").strip().lower() == "non_stock" else "stock"
+
             item_rows.append(
                 {
                     "sr_no": item_idx,
                     "id": item.id,
                     "item_name": item_name_clean,
                     "uom": uom_label,
+                    "stock_type": stock_type,
                     "opening_quantity": opening_qty,
                     "inward_quantity": inward_qty,
                     "total_quantity": total_qty,
@@ -551,12 +571,14 @@ def _save_daily_config_row(
     item_levels: dict,
     daily_signatures: list[str],
     daily_signature_images: dict[str, str],
+    item_stock_types: Optional[dict[str, str]] = None,
 ) -> tuple[str, str]:
     now_iso = datetime.utcnow().isoformat()
     updater = getattr(user, "name", None) or getattr(user, "email", None) or "Admin"
     config_str = json.dumps({
         "selected_groups": selected_groups,
         "item_levels": item_levels,
+        "item_stock_types": item_stock_types or {},
         "daily_signatures": daily_signatures,
         "daily_signature_images": daily_signature_images,
     })
@@ -632,6 +654,16 @@ def update_daily_wise_config(
     else:
         cleaned_levels = current_cfg.get("item_levels") or {}
 
+    if payload.item_stock_types is not None:
+        cleaned_stock_types: dict[str, str] = {}
+        for key, val in payload.item_stock_types.items():
+            k_clean = str(key or "").strip()
+            if not k_clean:
+                continue
+            cleaned_stock_types[k_clean] = "non_stock" if str(val or "").strip().lower() == "non_stock" else "stock"
+    else:
+        cleaned_stock_types = current_cfg.get("item_stock_types") or {}
+
     if payload.daily_signatures is not None:
         if not getattr(user, "is_super_admin", False):
             raise HTTPException(status_code=403, detail="Only Super Admin can configure Daily Wise Report signatures.")
@@ -649,11 +681,12 @@ def update_daily_wise_config(
 
     daily_signature_images = current_cfg.get("daily_signature_images") or {}
     updater, now_iso = _save_daily_config_row(
-        db, user, cleaned_groups, cleaned_levels, cleaned_sigs, daily_signature_images
+        db, user, cleaned_groups, cleaned_levels, cleaned_sigs, daily_signature_images, cleaned_stock_types
     )
     return {
         "selected_groups": cleaned_groups,
         "item_levels": cleaned_levels,
+        "item_stock_types": cleaned_stock_types,
         "daily_signatures": cleaned_sigs,
         "daily_signature_images": daily_signature_images,
         "updated_by": updater,
@@ -688,6 +721,7 @@ async def upload_daily_wise_signature(
         current_cfg.get("item_levels") or {},
         current_cfg.get("daily_signatures") if current_cfg.get("daily_signatures") is not None else ["Stores Officer", "QC Engineer", "Factory Manager"],
         daily_signature_images,
+        current_cfg.get("item_stock_types") or {},
     )
     return {
         "designation": d_clean,
@@ -719,6 +753,7 @@ def delete_daily_wise_signature(
         current_cfg.get("item_levels") or {},
         current_cfg.get("daily_signatures") if current_cfg.get("daily_signatures") is not None else ["Stores Officer", "QC Engineer", "Factory Manager"],
         daily_signature_images,
+        current_cfg.get("item_stock_types") or {},
     )
     return {"designation": designation.strip(), "removed": True}
 
@@ -790,6 +825,7 @@ def get_group_wise_stock_report(
     cfg = _load_daily_config(db) if daily_only else None
     allowed = _daily_allowed_map(db) if daily_only else None
     levels_map = (cfg.get("item_levels") or {}) if cfg else None
+    stock_types_map = (cfg.get("item_stock_types") or {}) if cfg else None
     data = build_group_wise_stock_data(
         db,
         date_from=date_from,
@@ -797,6 +833,7 @@ def get_group_wise_stock_report(
         group_filter=group,
         allowed_items_by_group=allowed,
         item_levels_map=levels_map,
+        item_stock_types_map=stock_types_map,
     )
     if daily_only:
         data["verification"] = {
@@ -960,6 +997,7 @@ def export_group_wise_stock_excel(
     cfg = _load_daily_config(db) if daily_only else None
     allowed = _daily_allowed_map(db) if daily_only else None
     levels_map = (cfg.get("item_levels") or {}) if cfg else None
+    stock_types_map = (cfg.get("item_stock_types") or {}) if cfg else None
     data = build_group_wise_stock_data(
         db,
         date_from=date_from,
@@ -967,6 +1005,7 @@ def export_group_wise_stock_excel(
         group_filter=group,
         allowed_items_by_group=allowed,
         item_levels_map=levels_map,
+        item_stock_types_map=stock_types_map,
     )
     # Re-validate verification status fresh from DB at export time
     if daily_only:
@@ -1039,9 +1078,40 @@ def export_group_wise_stock_excel(
                 wrap_text=True,
             )
 
-        sr_counter = 0
+        stock_items = []
+        non_stock_items = []
         for g in data["groups"]:
             for it in g["items"]:
+                if it.get("stock_type") == "non_stock":
+                    non_stock_items.append(it)
+                else:
+                    stock_items.append(it)
+
+        section_fill_stock = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+        section_fill_non_stock = PatternFill(start_color="FEF3C7", end_color="FEF3C7", fill_type="solid")
+        section_font_stock = Font(bold=True, color="92400E", size=10)
+        section_font_non_stock = Font(bold=True, color="92400E", size=10)
+
+        sr_counter = 0
+        for section_label, section_items, sec_fill, sec_font in [
+            ("Stock Item", stock_items, section_fill_stock, section_font_stock),
+            ("Non Stock Item", non_stock_items, section_fill_non_stock, section_font_non_stock),
+        ]:
+            if not section_items:
+                continue
+            dws.append(["", f"{section_label} ({len(section_items)})"] + [""] * 13)
+            sec_row = dws.max_row
+            dws.merge_cells(start_row=sec_row, start_column=2, end_row=sec_row, end_column=15)
+            for col_idx in range(1, 16):
+                sc = dws.cell(row=sec_row, column=col_idx)
+                sc.fill = sec_fill
+                sc.font = sec_font
+                sc.border = border
+                if col_idx == 2:
+                    sc.alignment = Alignment(horizontal="left", vertical="center")
+            dws.row_dimensions[sec_row].height = 20
+
+            for it in section_items:
                 sr_counter += 1
                 dws.append([
                     sr_counter,
