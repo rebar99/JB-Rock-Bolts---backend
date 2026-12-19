@@ -273,3 +273,22 @@ def get_hr_department(
 ) -> str:
     return resolve_hr_department(current_user, x_hr_department or department, db=db)
 
+
+def format_hr_access_label(
+    user: User,
+    db: Optional[Session] = None,
+    cat_map: Optional[dict[str, str]] = None,
+) -> str:
+    """Return a display label for a user's HR access ('Admin' or category names)."""
+    cats = user_hr_category_access(user)
+    if is_super_admin_user(user) or "all" in cats:
+        return "Admin"
+    if cat_map is None and db is not None:
+        from app.models.models import HREmployeeCategory
+        rows = db.query(HREmployeeCategory.code, HREmployeeCategory.name).all()
+        cat_map = {c: n for c, n in rows if c and n}
+    cat_map = cat_map or {}
+    fallback = {"head_office": "Rebar Plant", "site": "Rebar Site"}
+    labels = [cat_map.get(c) or fallback.get(c) or c.replace("_", " ").title() for c in cats]
+    return ", ".join(labels) if labels else "Rebar Plant"
+

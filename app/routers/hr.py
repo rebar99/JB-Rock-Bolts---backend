@@ -1593,6 +1593,30 @@ async def upload_employee_doc(
     setattr(emp, field_map[doc_type], url)
     emp.updated_by = current_user.name
     db.commit()
+    try:
+        doc_labels = {
+            "aadhaar": "Aadhaar Card",
+            "pan": "PAN Card",
+            "bank": "Bank Document",
+            "profile": "Profile Photo",
+            "qualification": "Qualification Document",
+        }
+        doc_label = doc_labels.get(doc_type, doc_type.title())
+        log = SystemLog(
+            action="Employee Document Uploaded",
+            entity_type="HREmployee",
+            entity_id=emp.id,
+            entity_name=emp.name,
+            details=f"{doc_label} uploaded for {emp.name} ({emp.employee_code}) by {current_user.name}.",
+            user=current_user.name,
+            workspace=_hr_log_workspace(dept),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
     return {"url": url, "doc_type": doc_type}
 
 
@@ -1871,10 +1895,11 @@ def bulk_mark_attendance(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    active_emp_doj = {
-        e.id: e.date_of_joining
-        for e in db.query(HREmployee.id, HREmployee.date_of_joining).filter(HREmployee.hr_department == dept, HREmployee.is_active == True).all()
-    }
+    active_emp_rows = db.query(HREmployee.id, HREmployee.date_of_joining, HREmployee.name).filter(
+        HREmployee.hr_department == dept, HREmployee.is_active == True
+    ).all()
+    active_emp_doj = {e.id: e.date_of_joining for e in active_emp_rows}
+    active_emp_names = {e.id: e.name for e in active_emp_rows}
     valid_records = []
     for rec in payload.records:
         if rec.attendance_date > date.today():
@@ -1937,12 +1962,27 @@ def bulk_mark_attendance(
     # ── Activity log ──────────────────────────────────────────────────────
     try:
         if valid_records:
+            unique_names = []
+            seen_names = set()
+            for r in valid_records:
+                nm = active_emp_names.get(r.employee_id)
+                if nm and nm not in seen_names:
+                    seen_names.add(nm)
+                    unique_names.append(nm)
+            if len(unique_names) == 0:
+                ent_label = "Multiple Employees"
+            elif len(unique_names) <= 3:
+                ent_label = ", ".join(unique_names)
+            else:
+                ent_label = f"{', '.join(unique_names[:3])} & {len(unique_names) - 3} more"
+            dates_str = sorted({r.attendance_date.strftime("%d-%b-%Y") for r in valid_records})
+            date_summary = dates_str[0] if len(dates_str) == 1 else f"{dates_str[0]} to {dates_str[-1]}"
             log = SystemLog(
                 action="Bulk Attendance Marked",
                 entity_type="HRAttendance",
-                entity_name="Multiple Employees",
-                details=f"Bulk attendance marked for {len(valid_records)} record(s) by {current_user.name}.",
-                changed_fields=f"{len(valid_records)} attendance records updated",
+                entity_name=ent_label,
+                details=f"Bulk attendance marked for {len(valid_records)} record(s) ({ent_label}) on {date_summary} by {current_user.name}.",
+                changed_fields=f"{len(valid_records)} attendance record(s) ({date_summary})",
                 user=current_user.name,
                 workspace=_hr_log_workspace(dept),
             )
@@ -2172,16 +2212,35 @@ def clear_ot(
     dept: str = Depends(get_hr_department),
 ):
     """Clear OT hours for a specific employee & date."""
-    _get_dept_employee(db, employee_id, dept)
+    emp = _get_dept_employee(db, employee_id, dept)
     existing = db.query(HRAttendance).filter(
         HRAttendance.employee_id == employee_id,
         HRAttendance.attendance_date == attendance_date,
     ).first()
     if existing:
+        old_ot = existing.ot_hours
         existing.ot_hours = None
         existing.ot_remarks = None
         existing.updated_by = current_user.name
         db.commit()
+        try:
+            dt_str = attendance_date.strftime("%d-%b-%Y")
+            log = SystemLog(
+                action="OT Cleared",
+                entity_type="HRAttendance",
+                entity_id=emp.id,
+                entity_name=emp.name,
+                details=f"OT hours cleared for {emp.name} ({emp.employee_code}) on {dt_str} by {current_user.name}.",
+                changed_fields=f"OT on {dt_str}: {old_ot or 0} hrs → Cleared",
+                user=current_user.name,
+                workspace=_hr_log_workspace(dept),
+            )
+            db.add(log)
+            db.commit()
+            db.refresh(log)
+            notifications.broadcast(log)
+        except Exception:
+            pass
     return {"success": True}
 
 
@@ -3775,6 +3834,25 @@ def recalculate_month_salaries(
         _apply_salary_recalculation(s, emp, cfg, db, current_user.name)
         updated_count += 1
     db.commit()
+    try:
+        if updated_count > 0:
+            MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+            m_name = MONTH_NAMES[payload.month] if 1 <= payload.month <= 12 else str(payload.month)
+            log = SystemLog(
+                action="Monthly Salary Recalculated",
+                entity_type="HRSalary",
+                entity_name=f"{m_name} {payload.year}",
+                details=f"Recalculated {updated_count} unpaid salary record(s) for {m_name} {payload.year} by {current_user.name}.",
+                changed_fields=f"{updated_count} salary record(s) updated",
+                user=current_user.name,
+                workspace=_hr_log_workspace(dept),
+            )
+            db.add(log)
+            db.commit()
+            db.refresh(log)
+            notifications.broadcast(log)
+    except Exception:
+        pass
     return {"recalculated_count": updated_count, "message": f"Recalculated {updated_count} salary record(s)."}
 
 
@@ -3985,6 +4063,26 @@ async def upload_salary_proof(
     url = save_upload_bytes(content, file.filename or "proof", subfolder="hr/payments")
     s.payment_proof_url = url
     db.commit()
+    try:
+        emp = s.employee or db.get(HREmployee, s.employee_id)
+        emp_name = emp.name if emp else f"Employee #{s.employee_id}"
+        MONTH_NAMES = ["", "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+        m_name = MONTH_NAMES[s.month] if 1 <= s.month <= 12 else str(s.month)
+        log = SystemLog(
+            action="Salary Payment Proof Uploaded",
+            entity_type="HRSalary",
+            entity_id=s.id,
+            entity_name=emp_name,
+            details=f"Salary payment proof uploaded for {emp_name} ({m_name} {s.year}) by {current_user.name}.",
+            user=current_user.name,
+            workspace=_hr_log_workspace(dept),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
     return {"url": url}
 
 

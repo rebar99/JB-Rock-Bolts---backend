@@ -576,9 +576,9 @@ def recent_logins(
     workspace's History list.
     """
     from app import notifications as notif
-    from app.models.models import SystemLog
-    from app.notifications import _normalize_workspace
-    from app.utils.auth import is_super_admin_user
+    from app.notifications import _normalize_workspace, _is_hr_workspace
+    from app.utils.auth import is_super_admin_user, user_hr_department_access, user_hr_category_access, format_hr_access_label
+    from app.models.models import HREmployeeCategory
     from app.routers.application_access import access_map
 
     is_admin = is_super_admin_user(current_user) or getattr(current_user, "is_admin", False) or any(r == "admin" for r in access_map(current_user).values())
@@ -589,14 +589,21 @@ def recent_logins(
     filter_ws = _normalize_workspace(workspace) if workspace else None
 
     # Which users are currently live in this workspace via SSE?
-    live_user_ids = {
-        u["user_id"]
-        for u in notif.get_online_users()
-        if not filter_ws or _normalize_workspace(u.get("workspace")) == filter_ws
-    }
+    live_user_ws: dict[int, str] = {}
+    for u_online in notif.get_online_users():
+        ws_list = [_normalize_workspace(w) for w in (u_online.get("workspaces") or [u_online.get("workspace")])]
+        if not filter_ws:
+            live_user_ws[u_online["user_id"]] = ws_list[0] if ws_list else "Marketing"
+        elif filter_ws == "HR":
+            hr_matches = [w for w in ws_list if _is_hr_workspace(w)]
+            if hr_matches:
+                live_user_ws[u_online["user_id"]] = hr_matches[-1]
+        elif filter_ws in ws_list:
+            live_user_ws[u_online["user_id"]] = filter_ws
 
-    # Fetch all users to inspect permissions
+    # Fetch all users and HR categories to inspect permissions & labels
     all_users = {u.id: u for u in db.query(User).all()}
+    hr_cat_map = {c.code: c.name for c in db.query(HREmployeeCategory).all() if c.code and c.name}
 
     all_sessions = (
         db.query(UserSession)
@@ -622,7 +629,8 @@ def recent_logins(
         has_store = bool(u.is_super_admin or acc.get("store_purchase") not in (None, "none"))
         has_accounts = bool(u.is_super_admin or acc.get("accounts") not in (None, "none"))
         has_hr = bool(u.is_super_admin or acc.get("hr") not in (None, "none"))
-        hr_dept_access = getattr(u, "hr_department_access", "head_office") or "head_office"
+        hr_dept_access = "both" if u.is_super_admin else user_hr_department_access(u)
+        hr_cats = ["all"] if u.is_super_admin else user_hr_category_access(u)
 
         # Filter by requested workspace:
         if filter_ws == "Store":
@@ -635,10 +643,10 @@ def recent_logins(
             if not has_accounts:
                 continue
         elif filter_ws == "HR - Site":
-            if not (has_hr and (u.is_super_admin or hr_dept_access in ("site", "both"))):
+            if not (has_hr and ("all" in hr_cats or "site" in hr_cats or hr_dept_access in ("site", "both"))):
                 continue
         elif filter_ws == "HR - Head Office":
-            if not (has_hr and (u.is_super_admin or hr_dept_access in ("head_office", "both"))):
+            if not (has_hr and ("all" in hr_cats or "head_office" in hr_cats or hr_dept_access in ("head_office", "both"))):
                 continue
         elif filter_ws == "HR":
             if not has_hr:
@@ -649,8 +657,11 @@ def recent_logins(
         seen_users.add(s.user_id)
 
         # Use live SSE status in this workspace as the definitive online indicator
-        s.is_active = s.user_id in live_user_ids
-        setattr(s, "workspace", filter_ws or "Marketing")
+        s.is_active = s.user_id in live_user_ws
+        if filter_ws and _is_hr_workspace(filter_ws):
+            setattr(s, "workspace", format_hr_access_label(u, db, hr_cat_map))
+        else:
+            setattr(s, "workspace", live_user_ws.get(s.user_id) or filter_ws or "Marketing")
 
         deduped.append(s)
         if len(deduped) >= 20:

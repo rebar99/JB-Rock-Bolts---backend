@@ -9,7 +9,7 @@ from app.database import get_db
 from app.models.models import SystemLog, User
 from app.schemas.log import SystemLogOut
 from app import notifications
-from app.utils.auth import get_current_user, get_current_user_from_token
+from app.utils.auth import get_current_user, get_current_user_from_token, is_super_admin_user, user_hr_department_access, format_hr_access_label
 
 router = APIRouter(prefix="/api/logs", tags=["Logs"])
 
@@ -24,8 +24,10 @@ def list_logs(limit: int = 100, workspace: Optional[str] = None, user_name: Opti
             # Also match legacy rows that have NULL or empty workspace (treat them as Marketing)
             if ws == "Marketing":
                 q = q.filter((SystemLog.workspace == ws) | (SystemLog.workspace == None) | (SystemLog.workspace == ""))
-            elif ws == "HR - Head Office":
-                q = q.filter((SystemLog.workspace == ws) | (SystemLog.workspace == "HR"))
+            elif ws == "HR":
+                q = q.filter(SystemLog.workspace.in_(["HR", "HR - Head Office", "HR - Site"]))
+            elif ws in ("HR - Head Office", "HR - Site"):
+                q = q.filter(SystemLog.workspace.in_([ws, "HR"]))
             else:
                 q = q.filter(SystemLog.workspace == ws)
         if user_name:
@@ -49,6 +51,8 @@ async def stream_logs(
     user_name: Optional[str] = None,
     user_email: Optional[str] = None,
     workspace: Optional[str] = None,
+    hr_all: bool = False,
+    db: Session = Depends(get_db),
     authenticated_user: User = Depends(get_current_user_from_token),
 ):
     """SSE endpoint — pushes new SystemLog entries to the browser in real time.
@@ -62,7 +66,18 @@ async def stream_logs(
     user_id = authenticated_user.id
     user_name = authenticated_user.name
     user_email = authenticated_user.email
-    notifications.add_client(queue, user_id, user_name or "", user_email or "", workspace or "")
+    can_all_hr = is_super_admin_user(authenticated_user) or user_hr_department_access(authenticated_user) == "both"
+    norm_ws = notifications._normalize_workspace(workspace or "")
+    hr_label = format_hr_access_label(authenticated_user, db) if notifications._is_hr_workspace(norm_ws) else None
+    notifications.add_client(
+        queue,
+        user_id,
+        user_name or "",
+        user_email or "",
+        workspace or "",
+        hr_all=bool(hr_all and can_all_hr),
+        hr_label=hr_label,
+    )
 
     async def event_gen():
         try:
