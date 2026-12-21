@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import (
     DCPAuditLog,
+    DCPDispatch,
     DCPMachine,
     DCPMachineMaintenance,
     DCPRawMaterial,
@@ -721,6 +722,89 @@ def create_entry(payload: DCPStageEntryPayload, user: User = Depends(get_current
     _audit(db, "DCPStageEntry", entry.id, "CREATE", user, {"stage": st, "size": size_label, "batch": batch_no, "accepted": payload.accepted_qty, "rejected": payload.rejected_qty})
     db.commit()
     return {"id": entry.id, "next_stage": nxt_stage}
+
+
+# ---------------------------------------------------------------------------
+# FINAL DISPATCH (DCP ANCHOR)
+# ---------------------------------------------------------------------------
+
+class DCPDispatchPayload(BaseModel):
+    dispatch_date: date
+    customer_name: str
+    customer_po_number: Optional[str] = None
+    product_name: str = "DCP Anchor"
+    product_size: str
+    batch_number: str = ""
+    dispatch_qty: float
+    vehicle_number: Optional[str] = None
+    transporter_name: Optional[str] = None
+    challan_number: Optional[str] = None
+    remarks: Optional[str] = None
+
+
+@router.get("/dispatches")
+def list_dispatches(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(DCPDispatch).order_by(DCPDispatch.dispatch_date.desc(), DCPDispatch.id.desc()).limit(250).all()
+    return [
+        {
+            "id": r.id,
+            "dispatch_date": str(r.dispatch_date),
+            "customer_name": r.customer_name,
+            "customer_po_number": r.customer_po_number,
+            "product_name": r.product_name,
+            "product_size": r.product_size,
+            "batch_number": r.batch_number,
+            "dispatch_qty": r.dispatch_qty,
+            "pending_qty": r.pending_qty,
+            "vehicle_number": r.vehicle_number,
+            "transporter_name": r.transporter_name,
+            "challan_number": r.challan_number,
+            "remarks": r.remarks,
+            "created_by": r.created_by,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/dispatches")
+def create_dispatch(payload: DCPDispatchPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if payload.dispatch_qty <= 0:
+        raise HTTPException(status_code=422, detail="Dispatch quantity must be positive.")
+    if not (payload.customer_name or "").strip():
+        raise HTTPException(status_code=422, detail="Customer name is required.")
+
+    cur = _get_or_create_stock(db, payload.product_size, payload.batch_number, "finished_goods")
+    avail = float(cur.pending_qty or 0)
+    if payload.dispatch_qty > avail + 1e-6:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only packed finished goods can be dispatched. Available stock for {payload.product_size} ({payload.batch_number}): {avail}.",
+        )
+
+    remaining = max(0.0, round(avail - payload.dispatch_qty, 4))
+    cur.processed_qty = round(float(cur.processed_qty or 0) + payload.dispatch_qty, 4)
+    cur.pending_qty = remaining
+
+    obj = DCPDispatch(
+        dispatch_date=payload.dispatch_date,
+        customer_name=payload.customer_name.strip(),
+        customer_po_number=(payload.customer_po_number or "").strip() or None,
+        product_name=(payload.product_name or "").strip() or "DCP Anchor",
+        product_size=payload.product_size.strip(),
+        batch_number=(payload.batch_number or "").strip(),
+        dispatch_qty=payload.dispatch_qty,
+        pending_qty=remaining,
+        vehicle_number=(payload.vehicle_number or "").strip() or None,
+        transporter_name=(payload.transporter_name or "").strip() or None,
+        challan_number=(payload.challan_number or "").strip() or None,
+        remarks=(payload.remarks or "").strip() or None,
+        created_by=_actor(user),
+    )
+    db.add(obj)
+    db.flush()
+    _audit(db, "DCPDispatch", obj.id, "CREATE", user, payload.model_dump())
+    db.commit()
+    return {"id": obj.id, "remaining_finished_goods": remaining}
 
 
 # ---------------------------------------------------------------------------

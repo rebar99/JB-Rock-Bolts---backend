@@ -2584,6 +2584,7 @@ class MPCuttingEntry(Base):
 
 
 
+
 class MPThreadingEntry(Base):
     __tablename__ = "mp_threading_entries"
 
@@ -2612,6 +2613,7 @@ class MPThreadingEntry(Base):
 
 
 
+
 class MPCNCEntry(Base):
     __tablename__ = "mp_cnc_entries"
 
@@ -2637,6 +2639,7 @@ class MPCNCEntry(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 
@@ -2850,6 +2853,47 @@ class DCPStageEntry(Base):
     operator_name = Column(String(150), nullable=True)
     incharge_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
     incharge_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class ProdDispatch(Base):
+    __tablename__ = "prod_dispatches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    dispatch_date = Column(Date, nullable=False, index=True)
+    customer_name = Column(String(200), nullable=False)
+    customer_po_number = Column(String(100), nullable=True)
+    product_name = Column(String(200), nullable=False, default="Rebar Coupler")
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    dispatch_qty = Column(Float, nullable=False, default=0)
+    pending_qty = Column(Float, nullable=False, default=0)
+    vehicle_number = Column(String(60), nullable=True)
+    transporter_name = Column(String(150), nullable=True)
+    challan_number = Column(String(100), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class DCPDispatch(Base):
+    __tablename__ = "dcp_dispatches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    dispatch_date = Column(Date, nullable=False, index=True)
+    customer_name = Column(String(200), nullable=False)
+    customer_po_number = Column(String(100), nullable=True)
+    product_name = Column(String(200), nullable=False, default="DCP Anchor")
+    product_size = Column(String(100), nullable=False, index=True)
+    batch_number = Column(String(100), nullable=False, default="", index=True)
+    dispatch_qty = Column(Float, nullable=False, default=0)
+    pending_qty = Column(Float, nullable=False, default=0)
+    vehicle_number = Column(String(60), nullable=True)
+    transporter_name = Column(String(150), nullable=True)
+    challan_number = Column(String(100), nullable=True)
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())

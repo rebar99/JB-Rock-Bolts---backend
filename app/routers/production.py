@@ -12,6 +12,7 @@ from app.models.models import (
     HREmployee,
     POLineItem,
     ProdAuditLog,
+    ProdDispatch,
     ProdEmployeeAssignment,
     ProdEntry,
     ProdMachine,
@@ -2156,6 +2157,99 @@ def create_packing(payload: PackingPayload, user: User = Depends(get_current_use
     _log_audit(db, "ProdPacking", pk.id, "CREATE", user, new_values=payload.model_dump())
     db.commit()
     return {"id": pk.id, "packing_number": pk.packing_number}
+
+
+# ---------------------------------------------------------------------------
+# FINAL DISPATCH (COUPER)
+# ---------------------------------------------------------------------------
+
+class CouplerDispatchPayload(BaseModel):
+    dispatch_date: date
+    customer_name: str
+    customer_po_number: Optional[str] = None
+    product_name: str = "Rebar Coupler"
+    product_size_id: int
+    dispatch_qty: float
+    vehicle_number: Optional[str] = None
+    transporter_name: Optional[str] = None
+    challan_number: Optional[str] = None
+    remarks: Optional[str] = None
+
+
+@router.get("/dispatches")
+def list_coupler_dispatches(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(ProdDispatch).order_by(ProdDispatch.dispatch_date.desc(), ProdDispatch.id.desc()).limit(250).all()
+    return [
+        {
+            "id": r.id,
+            "dispatch_date": str(r.dispatch_date),
+            "customer_name": r.customer_name,
+            "customer_po_number": r.customer_po_number,
+            "product_name": r.product_name,
+            "product_size_id": r.product_size_id,
+            "coupler_size": r.coupler_size,
+            "dispatch_qty": r.dispatch_qty,
+            "pending_qty": r.pending_qty,
+            "vehicle_number": r.vehicle_number,
+            "transporter_name": r.transporter_name,
+            "challan_number": r.challan_number,
+            "remarks": r.remarks,
+            "created_by": r.created_by,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/dispatches")
+def create_coupler_dispatch(payload: CouplerDispatchPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if payload.dispatch_qty <= 0:
+        raise HTTPException(status_code=422, detail="Dispatch quantity must be positive.")
+    if not (payload.customer_name or "").strip():
+        raise HTTPException(status_code=422, detail="Customer name is required.")
+
+    sz = db.get(ProdProductSize, payload.product_size_id)
+    if not sz:
+        raise HTTPException(status_code=404, detail="Product size not found.")
+
+    fg_row = _get_or_create_stage_stock(db, sz.id, sz.coupler_size, "finished_goods")
+    avail = float(fg_row.pending_qty or 0)
+    if payload.dispatch_qty > avail + 1e-6:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only packed finished goods can be dispatched. Available stock for {sz.coupler_size}: {avail} Nos.",
+        )
+
+    remaining = max(0.0, round(avail - payload.dispatch_qty, 4))
+    disp = ProdDispatch(
+        dispatch_date=payload.dispatch_date,
+        customer_name=payload.customer_name.strip(),
+        customer_po_number=(payload.customer_po_number or "").strip() or None,
+        product_name=(payload.product_name or "").strip() or sz.product_name or "Rebar Coupler",
+        product_size_id=sz.id,
+        coupler_size=sz.coupler_size,
+        dispatch_qty=payload.dispatch_qty,
+        pending_qty=remaining,
+        vehicle_number=(payload.vehicle_number or "").strip() or None,
+        transporter_name=(payload.transporter_name or "").strip() or None,
+        challan_number=(payload.challan_number or "").strip() or None,
+        remarks=(payload.remarks or "").strip() or None,
+        created_by=_actor_name(user),
+    )
+    db.add(disp)
+    db.flush()
+
+    _adjust_stage_stock(
+        db, sz.id, sz.coupler_size, "finished_goods", user, "OUT",
+        processed_delta=payload.dispatch_qty,
+        pending_delta=-payload.dispatch_qty,
+        reference_type="ProdDispatch",
+        reference_id=disp.id,
+        remarks=f"Dispatched to {disp.customer_name}" + (f" (Challan: {disp.challan_number})" if disp.challan_number else ""),
+    )
+
+    _log_audit(db, "ProdDispatch", disp.id, "CREATE", user, new_values=payload.model_dump())
+    db.commit()
+    return {"id": disp.id, "remaining_finished_goods": remaining}
 
 
 # ---------------------------------------------------------------------------
