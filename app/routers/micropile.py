@@ -1,0 +1,1325 @@
+from datetime import date
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+from pydantic import BaseModel
+from sqlalchemy import func
+from sqlalchemy.orm import Session
+
+from app.database import get_db
+from app.models.models import (
+    HREmployee,
+    MPCNCEntry,
+    MPCuttingEntry,
+    MPDispatch,
+    MPMachine,
+    MPMachineMaintenance,
+    MPPaintingEntry,
+    MPRawMaterial,
+    MPShift,
+    MPShiftAssignment,
+    MPStageStock,
+    MPThreadingEntry,
+    User,
+)
+from app.routers.upload_helpers import make_excel_response
+from app.utils.auth import get_current_user
+
+router = APIRouter(prefix="/api/production/micropile", tags=["Micropile Production"])
+
+
+def _actor(user: User) -> str:
+    return getattr(user, "name", None) or getattr(user, "email", None) or f"User#{user.id}"
+
+
+def _ensure_shifts(db: Session) -> None:
+    if db.query(MPShift).count() == 0:
+        db.add(MPShift(shift_name="Day Shift", start_time="08:00", end_time="20:00", is_active=True))
+        db.add(MPShift(shift_name="Night Shift", start_time="20:00", end_time="08:00", is_active=True))
+        db.commit()
+
+
+def _get_or_create_stage_stock(db: Session, pipe_diameter: str, pipe_length: str, stage: str) -> MPStageStock:
+    dia = (pipe_diameter or "").strip()
+    ln = (pipe_length or "").strip()
+    row = (
+        db.query(MPStageStock)
+        .filter(
+            func.lower(MPStageStock.pipe_diameter) == dia.lower(),
+            func.lower(MPStageStock.pipe_length) == ln.lower(),
+            MPStageStock.stage == stage,
+        )
+        .first()
+    )
+    if not row:
+        row = MPStageStock(
+            pipe_diameter=dia,
+            pipe_length=ln,
+            stage=stage,
+            received_qty=0,
+            processed_qty=0,
+            accepted_qty=0,
+            rejected_qty=0,
+            dispatched_qty=0,
+            pending_qty=0,
+        )
+        db.add(row)
+        db.flush()
+    return row
+
+
+def _resolve_emp(db: Session, emp_id: Optional[int], fallback_name: Optional[str]) -> tuple[Optional[int], Optional[str]]:
+    if emp_id:
+        emp = db.get(HREmployee, emp_id)
+        if emp:
+            return emp.id, emp.name
+    return emp_id, fallback_name
+
+
+# ---------------------------------------------------------------------------
+# PYDANTIC SCHEMAS
+# ---------------------------------------------------------------------------
+
+class MPMachinePayload(BaseModel):
+    machine_name: str
+    machine_code: str
+    category: str  # cutting, threading, cnc
+    capacity: Optional[str] = None
+    location: Optional[str] = None
+    installation_date: Optional[date] = None
+    status: str = "Running"
+    maintenance_details: Optional[str] = None
+    is_active: bool = True
+
+
+class MPMaintenancePayload(BaseModel):
+    machine_id: int
+    maintenance_date: date
+    issue_description: str
+    action_taken: Optional[str] = None
+    downtime_minutes: float = 0
+    status: str = "Completed"
+    performed_by: Optional[str] = None
+    remarks: Optional[str] = None
+
+
+class MPShiftPayload(BaseModel):
+    shift_name: str
+    start_time: str = "08:00"
+    end_time: str = "20:00"
+    is_active: bool = True
+
+
+class MPAssignmentPayload(BaseModel):
+    machine_id: int
+    shift_id: int
+    employee_id: int
+    role: str = "Operator"
+    assigned_date: date
+
+
+class MPRawMaterialPayload(BaseModel):
+    material_name: str
+    pipe_type: Optional[str] = None
+    pipe_diameter: str
+    pipe_thickness: Optional[str] = None
+    pipe_length: str = "6 mtr"
+    received_qty_nos: float
+    total_weight_kg: float = 0
+    supplier_name: Optional[str] = None
+    received_date: date
+    batch_number: str
+    remarks: Optional[str] = None
+
+
+class MPCuttingPayload(BaseModel):
+    production_date: date
+    shift_id: int
+    machine_id: int
+    raw_material_id: int
+    required_cutting_length: str
+    total_pipes_issued: float
+    total_weight_issued: float = 0
+    total_pieces_cut: float
+    accepted_qty: float
+    rejected_qty: float = 0
+    wastage: float = 0
+    operator_id: Optional[int] = None
+    incharge_id: Optional[int] = None
+    remarks: Optional[str] = None
+
+
+class MPThreadingPayload(BaseModel):
+    production_date: date
+    shift_id: int
+    machine_id: int
+    pipe_diameter: str
+    pipe_length: str = ""
+    thread_size: Optional[str] = None
+    thread_length: Optional[str] = None
+    actual_threading_qty: float
+    accepted_qty: float
+    rejected_qty: float = 0
+    rejection_reason: Optional[str] = None
+    operator_id: Optional[int] = None
+    incharge_id: Optional[int] = None
+    remarks: Optional[str] = None
+
+
+class MPCNCPayload(BaseModel):
+    production_date: date
+    shift_id: int
+    machine_id: int
+    pipe_diameter: str
+    pipe_length: str = ""
+    actual_processed_qty: float
+    accepted_qty: float
+    rejected_qty: float = 0
+    rejection_reason: Optional[str] = None
+    operator_id: Optional[int] = None
+    incharge_id: Optional[int] = None
+    remarks: Optional[str] = None
+
+
+class MPPaintingPayload(BaseModel):
+    painting_date: date
+    shift_id: int
+    pipe_diameter: str
+    pipe_length: str = ""
+    paint_type: Optional[str] = None
+    paint_colour: Optional[str] = None
+    actual_painted_qty: float
+    accepted_qty: float
+    rejected_qty: float = 0
+    operator_id: Optional[int] = None
+    remarks: Optional[str] = None
+
+
+class MPDispatchPayload(BaseModel):
+    dispatch_date: date
+    customer_name: str
+    customer_po_number: Optional[str] = None
+    product_name: str = "Micropile"
+    pipe_diameter: str
+    pipe_length: str = ""
+    dispatch_qty: float
+    vehicle_number: Optional[str] = None
+    transporter_name: Optional[str] = None
+    challan_number: Optional[str] = None
+    remarks: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# HR EMPLOYEES (reused from HR module)
+# ---------------------------------------------------------------------------
+
+@router.get("/hr-employees")
+def list_hr_employees(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    emps = db.query(HREmployee).filter(HREmployee.is_active == True).order_by(HREmployee.name.asc()).all()
+    return [
+        {"id": e.id, "emp_code": getattr(e, "emp_code", ""), "name": e.name, "designation": getattr(e, "designation", "")}
+        for e in emps
+    ]
+
+
+# ---------------------------------------------------------------------------
+# MACHINES & MAINTENANCE
+# ---------------------------------------------------------------------------
+
+@router.get("/machines")
+def list_machines(
+    category: Optional[str] = Query(default=None),
+    active_only: bool = Query(default=False),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    q = db.query(MPMachine)
+    if category:
+        q = q.filter(MPMachine.category == category)
+    if active_only:
+        q = q.filter(MPMachine.is_active == True)
+    rows = q.order_by(MPMachine.category.asc(), MPMachine.machine_name.asc()).all()
+    return [
+        {
+            "id": m.id,
+            "machine_name": m.machine_name,
+            "machine_code": m.machine_code,
+            "category": m.category,
+            "capacity": m.capacity,
+            "location": m.location,
+            "installation_date": str(m.installation_date) if m.installation_date else None,
+            "status": m.status,
+            "maintenance_details": m.maintenance_details,
+            "is_active": m.is_active,
+        }
+        for m in rows
+    ]
+
+
+@router.post("/machines")
+def create_machine(payload: MPMachinePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    code = payload.machine_code.strip()
+    if db.query(MPMachine).filter(func.lower(MPMachine.machine_code) == code.lower()).first():
+        raise HTTPException(status_code=409, detail=f"Machine code '{code}' already exists.")
+    if payload.category not in ("cutting", "threading", "cnc"):
+        raise HTTPException(status_code=422, detail="Category must be cutting, threading, or cnc.")
+    obj = MPMachine(
+        machine_name=payload.machine_name.strip(),
+        machine_code=code,
+        category=payload.category,
+        capacity=payload.capacity,
+        location=payload.location,
+        installation_date=payload.installation_date,
+        status=payload.status,
+        maintenance_details=payload.maintenance_details,
+        is_active=payload.is_active,
+        created_by=_actor(user),
+        updated_by=_actor(user),
+    )
+    db.add(obj)
+    db.commit()
+    return {"id": obj.id, "machine_code": obj.machine_code}
+
+
+@router.put("/machines/{machine_id}")
+def update_machine(machine_id: int, payload: MPMachinePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(MPMachine, machine_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    code = payload.machine_code.strip()
+    dup = db.query(MPMachine).filter(func.lower(MPMachine.machine_code) == code.lower(), MPMachine.id != machine_id).first()
+    if dup:
+        raise HTTPException(status_code=409, detail=f"Machine code '{code}' already exists.")
+    obj.machine_name = payload.machine_name.strip()
+    obj.machine_code = code
+    obj.category = payload.category
+    obj.capacity = payload.capacity
+    obj.location = payload.location
+    obj.installation_date = payload.installation_date
+    obj.status = payload.status
+    obj.maintenance_details = payload.maintenance_details
+    obj.is_active = payload.is_active
+    obj.updated_by = _actor(user)
+    db.commit()
+    return {"id": obj.id}
+
+
+@router.get("/machines/maintenance")
+def list_maintenance(machine_id: Optional[int] = Query(default=None), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(MPMachineMaintenance)
+    if machine_id:
+        q = q.filter(MPMachineMaintenance.machine_id == machine_id)
+    rows = q.order_by(MPMachineMaintenance.maintenance_date.desc(), MPMachineMaintenance.id.desc()).limit(200).all()
+    return [
+        {
+            "id": r.id,
+            "machine_id": r.machine_id,
+            "machine_name": r.machine_name,
+            "maintenance_date": str(r.maintenance_date),
+            "issue_description": r.issue_description,
+            "action_taken": r.action_taken,
+            "downtime_minutes": r.downtime_minutes,
+            "status": r.status,
+            "performed_by": r.performed_by,
+            "remarks": r.remarks,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/machines/maintenance")
+def create_maintenance(payload: MPMaintenancePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    m = db.get(MPMachine, payload.machine_id)
+    if not m:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    obj = MPMachineMaintenance(
+        machine_id=m.id,
+        machine_name=m.machine_name,
+        maintenance_date=payload.maintenance_date,
+        issue_description=payload.issue_description.strip(),
+        action_taken=payload.action_taken,
+        downtime_minutes=payload.downtime_minutes,
+        status=payload.status,
+        performed_by=payload.performed_by,
+        remarks=payload.remarks,
+        created_by=_actor(user),
+    )
+    db.add(obj)
+    db.commit()
+    return {"id": obj.id}
+
+
+# ---------------------------------------------------------------------------
+# SHIFTS & ASSIGNMENTS
+# ---------------------------------------------------------------------------
+
+@router.get("/shifts")
+def list_shifts(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _ensure_shifts(db)
+    rows = db.query(MPShift).order_by(MPShift.id.asc()).all()
+    return [
+        {"id": s.id, "shift_name": s.shift_name, "start_time": s.start_time, "end_time": s.end_time, "is_active": s.is_active}
+        for s in rows
+    ]
+
+
+@router.post("/shifts")
+def create_shift(payload: MPShiftPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    name = payload.shift_name.strip()
+    if db.query(MPShift).filter(func.lower(MPShift.shift_name) == name.lower()).first():
+        raise HTTPException(status_code=409, detail=f"Shift '{name}' already exists.")
+    obj = MPShift(shift_name=name, start_time=payload.start_time, end_time=payload.end_time, is_active=payload.is_active)
+    db.add(obj)
+    db.commit()
+    return {"id": obj.id}
+
+
+@router.put("/shifts/{shift_id}")
+def update_shift(shift_id: int, payload: MPShiftPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(MPShift, shift_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Shift not found.")
+    obj.shift_name = payload.shift_name.strip()
+    obj.start_time = payload.start_time
+    obj.end_time = payload.end_time
+    obj.is_active = payload.is_active
+    db.commit()
+    return {"id": obj.id}
+
+
+@router.get("/assignments")
+def list_assignments(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(MPShiftAssignment).filter(MPShiftAssignment.is_active == True).order_by(MPShiftAssignment.id.desc()).all()
+    m_map = {m.id: m.machine_name for m in db.query(MPMachine).all()}
+    s_map = {s.id: s.shift_name for s in db.query(MPShift).all()}
+    return [
+        {
+            "id": a.id,
+            "machine_id": a.machine_id,
+            "machine_name": m_map.get(a.machine_id, "—"),
+            "shift_id": a.shift_id,
+            "shift_name": s_map.get(a.shift_id, "—"),
+            "employee_id": a.employee_id,
+            "employee_name": a.employee_name,
+            "role": a.role,
+            "assigned_date": str(a.assigned_date),
+        }
+        for a in rows
+    ]
+
+
+@router.post("/assignments")
+def create_assignment(payload: MPAssignmentPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    m = db.get(MPMachine, payload.machine_id)
+    s = db.get(MPShift, payload.shift_id)
+    emp = db.get(HREmployee, payload.employee_id)
+    if not m or not s or not emp:
+        raise HTTPException(status_code=404, detail="Machine, shift, or HR employee not found.")
+    obj = MPShiftAssignment(
+        machine_id=m.id,
+        shift_id=s.id,
+        employee_id=emp.id,
+        employee_name=emp.name,
+        role=payload.role,
+        assigned_date=payload.assigned_date,
+        is_active=True,
+        created_by=_actor(user),
+    )
+    db.add(obj)
+    db.commit()
+    return {"id": obj.id}
+
+
+@router.delete("/assignments/{assignment_id}")
+def delete_assignment(assignment_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(MPShiftAssignment, assignment_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Assignment not found.")
+    obj.is_active = False
+    db.commit()
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# RAW MATERIAL PIPE RECEIVED
+# ---------------------------------------------------------------------------
+
+@router.get("/raw-materials")
+def list_raw_materials(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(MPRawMaterial).order_by(MPRawMaterial.received_date.desc(), MPRawMaterial.id.desc()).all()
+    return [
+        {
+            "id": r.id,
+            "material_name": r.material_name,
+            "pipe_type": r.pipe_type,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_thickness": r.pipe_thickness,
+            "pipe_length": r.pipe_length,
+            "received_qty_nos": r.received_qty_nos,
+            "total_weight_kg": r.total_weight_kg,
+            "issued_qty_nos": r.issued_qty_nos,
+            "issued_weight_kg": r.issued_weight_kg,
+            "available_qty_nos": r.available_qty_nos,
+            "available_weight_kg": r.available_weight_kg,
+            "supplier_name": r.supplier_name,
+            "received_date": str(r.received_date),
+            "batch_number": r.batch_number,
+            "status": r.status,
+            "remarks": r.remarks,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/raw-materials")
+def create_raw_material(payload: MPRawMaterialPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if payload.received_qty_nos <= 0 or payload.total_weight_kg < 0:
+        raise HTTPException(status_code=422, detail="Received quantity must be positive and weight cannot be negative.")
+    bno = payload.batch_number.strip()
+    if db.query(MPRawMaterial).filter(func.lower(MPRawMaterial.batch_number) == bno.lower()).first():
+        raise HTTPException(status_code=409, detail=f"Batch number '{bno}' already exists.")
+    obj = MPRawMaterial(
+        material_name=payload.material_name.strip(),
+        pipe_type=payload.pipe_type,
+        pipe_diameter=payload.pipe_diameter.strip(),
+        pipe_thickness=payload.pipe_thickness,
+        pipe_length=(payload.pipe_length or "").strip(),
+        received_qty_nos=payload.received_qty_nos,
+        total_weight_kg=payload.total_weight_kg,
+        available_qty_nos=payload.received_qty_nos,
+        available_weight_kg=payload.total_weight_kg,
+        supplier_name=payload.supplier_name,
+        received_date=payload.received_date,
+        batch_number=bno,
+        status="Available",
+        remarks=payload.remarks,
+        created_by=_actor(user),
+        updated_by=_actor(user),
+    )
+    db.add(obj)
+    db.commit()
+    return {"id": obj.id, "batch_number": obj.batch_number}
+
+
+@router.put("/raw-materials/{rm_id}")
+def update_raw_material(rm_id: int, payload: MPRawMaterialPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(MPRawMaterial, rm_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Raw material record not found.")
+    if payload.received_qty_nos < float(obj.issued_qty_nos or 0):
+        raise HTTPException(status_code=422, detail="Received quantity cannot be less than already issued quantity.")
+    obj.material_name = payload.material_name.strip()
+    obj.pipe_type = payload.pipe_type
+    obj.pipe_diameter = payload.pipe_diameter.strip()
+    obj.pipe_thickness = payload.pipe_thickness
+    obj.pipe_length = (payload.pipe_length or "").strip()
+    obj.received_qty_nos = payload.received_qty_nos
+    obj.total_weight_kg = payload.total_weight_kg
+    obj.available_qty_nos = max(0.0, round(payload.received_qty_nos - float(obj.issued_qty_nos or 0), 4))
+    obj.available_weight_kg = max(0.0, round(payload.total_weight_kg - float(obj.issued_weight_kg or 0), 4))
+    obj.supplier_name = payload.supplier_name
+    obj.received_date = payload.received_date
+    obj.remarks = payload.remarks
+    obj.status = "Complete" if obj.available_qty_nos <= 0 else ("Available" if obj.issued_qty_nos <= 0 else "Partially Issued")
+    obj.updated_by = _actor(user)
+    db.commit()
+    return {"id": obj.id}
+
+
+# ---------------------------------------------------------------------------
+# STAGE STOCK
+# ---------------------------------------------------------------------------
+
+@router.get("/stage-stock")
+def list_stage_stock(stage: Optional[str] = Query(default=None), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    q = db.query(MPStageStock)
+    if stage:
+        q = q.filter(MPStageStock.stage == stage)
+    rows = q.order_by(MPStageStock.pipe_diameter.asc(), MPStageStock.stage.asc()).all()
+    return [
+        {
+            "id": r.id,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_length": r.pipe_length,
+            "stage": r.stage,
+            "received_qty": r.received_qty,
+            "processed_qty": r.processed_qty,
+            "accepted_qty": r.accepted_qty,
+            "rejected_qty": r.rejected_qty,
+            "dispatched_qty": r.dispatched_qty,
+            "pending_qty": r.pending_qty,
+        }
+        for r in rows
+    ]
+
+
+# ---------------------------------------------------------------------------
+# STAGE 1: PIPE CUTTING (GRINDER) -> transfers accepted to Threading
+# ---------------------------------------------------------------------------
+
+@router.get("/cutting")
+def list_cutting(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(MPCuttingEntry).order_by(MPCuttingEntry.production_date.desc(), MPCuttingEntry.id.desc()).limit(200).all()
+    return [
+        {
+            "id": r.id,
+            "production_date": str(r.production_date),
+            "shift_id": r.shift_id,
+            "shift_name": r.shift_name,
+            "machine_id": r.machine_id,
+            "machine_name": r.machine_name,
+            "machine_code": r.machine_code,
+            "raw_material_id": r.raw_material_id,
+            "batch_number": r.batch_number,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_thickness": r.pipe_thickness,
+            "pipe_length": r.pipe_length,
+            "required_cutting_length": r.required_cutting_length,
+            "total_pipes_issued": r.total_pipes_issued,
+            "total_weight_issued": r.total_weight_issued,
+            "total_pieces_cut": r.total_pieces_cut,
+            "accepted_qty": r.accepted_qty,
+            "rejected_qty": r.rejected_qty,
+            "wastage": r.wastage,
+            "operator_name": r.operator_name,
+            "incharge_name": r.incharge_name,
+            "remarks": r.remarks,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/cutting")
+def create_cutting(payload: MPCuttingPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rm = db.get(MPRawMaterial, payload.raw_material_id)
+    machine = db.get(MPMachine, payload.machine_id)
+    shift = db.get(MPShift, payload.shift_id)
+    if not rm or not machine or not shift:
+        raise HTTPException(status_code=404, detail="Raw material batch, machine, or shift not found.")
+    if payload.total_pipes_issued <= 0:
+        raise HTTPException(status_code=422, detail="Total pipes issued must be positive.")
+    if payload.total_pipes_issued > float(rm.available_qty_nos or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Insufficient raw material in batch {rm.batch_number}. Available: {rm.available_qty_nos} Nos.")
+    if payload.total_weight_issued > 0 and payload.total_weight_issued > float(rm.available_weight_kg or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Insufficient weight in batch {rm.batch_number}. Available: {rm.available_weight_kg} KG.")
+    if payload.accepted_qty < 0 or payload.rejected_qty < 0:
+        raise HTTPException(status_code=422, detail="Accepted and rejected quantities cannot be negative.")
+    if abs((payload.accepted_qty + payload.rejected_qty) - payload.total_pieces_cut) > 1e-4:
+        raise HTTPException(status_code=422, detail="Accepted + Rejected must equal Total Pieces Cut.")
+
+    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
+    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, None)
+
+    rm.issued_qty_nos = round(float(rm.issued_qty_nos or 0) + payload.total_pipes_issued, 4)
+    rm.issued_weight_kg = round(float(rm.issued_weight_kg or 0) + payload.total_weight_issued, 4)
+    rm.available_qty_nos = max(0.0, round(float(rm.available_qty_nos or 0) - payload.total_pipes_issued, 4))
+    rm.available_weight_kg = max(0.0, round(float(rm.available_weight_kg or 0) - payload.total_weight_issued, 4))
+    rm.status = "Complete" if rm.available_qty_nos <= 0 else "Partially Issued"
+
+    entry = MPCuttingEntry(
+        production_date=payload.production_date,
+        shift_id=shift.id,
+        shift_name=shift.shift_name,
+        machine_id=machine.id,
+        machine_name=machine.machine_name,
+        machine_code=machine.machine_code,
+        raw_material_id=rm.id,
+        batch_number=rm.batch_number,
+        pipe_diameter=rm.pipe_diameter,
+        pipe_thickness=rm.pipe_thickness,
+        pipe_length=payload.required_cutting_length.strip(),
+        required_cutting_length=payload.required_cutting_length.strip(),
+        total_pipes_issued=payload.total_pipes_issued,
+        total_weight_issued=payload.total_weight_issued,
+        total_pieces_cut=payload.total_pieces_cut,
+        accepted_qty=payload.accepted_qty,
+        rejected_qty=payload.rejected_qty,
+        wastage=payload.wastage,
+        operator_id=op_id,
+        operator_name=op_name,
+        incharge_id=inc_id,
+        incharge_name=inc_name,
+        remarks=payload.remarks,
+        created_by=_actor(user),
+    )
+    db.add(entry)
+
+    # Transfer ONLY accepted quantity to Threading Pending Stock
+    if payload.accepted_qty > 0:
+        nxt = _get_or_create_stage_stock(db, rm.pipe_diameter, payload.required_cutting_length.strip(), "threading")
+        nxt.received_qty = round(float(nxt.received_qty or 0) + payload.accepted_qty, 4)
+        nxt.pending_qty = round(float(nxt.pending_qty or 0) + payload.accepted_qty, 4)
+
+    db.commit()
+    return {"id": entry.id}
+
+
+# ---------------------------------------------------------------------------
+# STAGE 2: THREADING -> transfers accepted to CNC
+# ---------------------------------------------------------------------------
+
+@router.get("/threading")
+def list_threading(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(MPThreadingEntry).order_by(MPThreadingEntry.production_date.desc(), MPThreadingEntry.id.desc()).limit(200).all()
+    return [
+        {
+            "id": r.id,
+            "production_date": str(r.production_date),
+            "shift_id": r.shift_id,
+            "shift_name": r.shift_name,
+            "machine_id": r.machine_id,
+            "machine_name": r.machine_name,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_length": r.pipe_length,
+            "thread_size": r.thread_size,
+            "thread_length": r.thread_length,
+            "total_received_qty": r.total_received_qty,
+            "actual_threading_qty": r.actual_threading_qty,
+            "accepted_qty": r.accepted_qty,
+            "rejected_qty": r.rejected_qty,
+            "rejection_reason": r.rejection_reason,
+            "operator_name": r.operator_name,
+            "incharge_name": r.incharge_name,
+            "remarks": r.remarks,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/threading")
+def create_threading(payload: MPThreadingPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    machine = db.get(MPMachine, payload.machine_id)
+    shift = db.get(MPShift, payload.shift_id)
+    if not machine or not shift:
+        raise HTTPException(status_code=404, detail="Machine or shift not found.")
+    if payload.actual_threading_qty <= 0:
+        raise HTTPException(status_code=422, detail="Actual threading quantity must be positive.")
+    if abs((payload.accepted_qty + payload.rejected_qty) - payload.actual_threading_qty) > 1e-4:
+        raise HTTPException(status_code=422, detail="Accepted + Rejected must equal Actual Threading Quantity.")
+
+    cur = _get_or_create_stage_stock(db, payload.pipe_diameter, payload.pipe_length, "threading")
+    if payload.actual_threading_qty > float(cur.pending_qty or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Insufficient Threading pending stock for {payload.pipe_diameter} ({payload.pipe_length}). Pending: {cur.pending_qty}.")
+
+    prev_pending = float(cur.pending_qty or 0)
+    cur.processed_qty = round(float(cur.processed_qty or 0) + payload.actual_threading_qty, 4)
+    cur.accepted_qty = round(float(cur.accepted_qty or 0) + payload.accepted_qty, 4)
+    cur.rejected_qty = round(float(cur.rejected_qty or 0) + payload.rejected_qty, 4)
+    cur.pending_qty = max(0.0, round(prev_pending - payload.actual_threading_qty, 4))
+
+    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
+    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, None)
+
+    entry = MPThreadingEntry(
+        production_date=payload.production_date,
+        shift_id=shift.id,
+        shift_name=shift.shift_name,
+        machine_id=machine.id,
+        machine_name=machine.machine_name,
+        pipe_diameter=payload.pipe_diameter.strip(),
+        pipe_length=payload.pipe_length.strip(),
+        thread_size=payload.thread_size,
+        thread_length=payload.thread_length,
+        total_received_qty=prev_pending,
+        actual_threading_qty=payload.actual_threading_qty,
+        accepted_qty=payload.accepted_qty,
+        rejected_qty=payload.rejected_qty,
+        rejection_reason=payload.rejection_reason,
+        operator_id=op_id,
+        operator_name=op_name,
+        incharge_id=inc_id,
+        incharge_name=inc_name,
+        remarks=payload.remarks,
+        created_by=_actor(user),
+    )
+    db.add(entry)
+
+    # Transfer ONLY accepted quantity to CNC Pending Stock
+    if payload.accepted_qty > 0:
+        nxt = _get_or_create_stage_stock(db, payload.pipe_diameter, payload.pipe_length, "cnc")
+        nxt.received_qty = round(float(nxt.received_qty or 0) + payload.accepted_qty, 4)
+        nxt.pending_qty = round(float(nxt.pending_qty or 0) + payload.accepted_qty, 4)
+
+    db.commit()
+    return {"id": entry.id}
+
+
+# ---------------------------------------------------------------------------
+# STAGE 3: CNC MACHINE -> transfers accepted to Painting
+# ---------------------------------------------------------------------------
+
+@router.get("/cnc")
+def list_cnc(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(MPCNCEntry).order_by(MPCNCEntry.production_date.desc(), MPCNCEntry.id.desc()).limit(200).all()
+    return [
+        {
+            "id": r.id,
+            "production_date": str(r.production_date),
+            "shift_id": r.shift_id,
+            "shift_name": r.shift_name,
+            "machine_id": r.machine_id,
+            "machine_name": r.machine_name,
+            "machine_code": r.machine_code,
+            "pipe_size": r.pipe_size,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_length": r.pipe_length,
+            "total_pending_qty": r.total_pending_qty,
+            "actual_processed_qty": r.actual_processed_qty,
+            "accepted_qty": r.accepted_qty,
+            "rejected_qty": r.rejected_qty,
+            "rejection_reason": r.rejection_reason,
+            "operator_name": r.operator_name,
+            "incharge_name": r.incharge_name,
+            "remarks": r.remarks,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/cnc")
+def create_cnc(payload: MPCNCPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    machine = db.get(MPMachine, payload.machine_id)
+    shift = db.get(MPShift, payload.shift_id)
+    if not machine or not shift:
+        raise HTTPException(status_code=404, detail="Machine or shift not found.")
+    if payload.actual_processed_qty <= 0:
+        raise HTTPException(status_code=422, detail="Actual processed quantity must be positive.")
+    if abs((payload.accepted_qty + payload.rejected_qty) - payload.actual_processed_qty) > 1e-4:
+        raise HTTPException(status_code=422, detail="Accepted + Rejected must equal Actual CNC Processed Quantity.")
+
+    cur = _get_or_create_stage_stock(db, payload.pipe_diameter, payload.pipe_length, "cnc")
+    if payload.actual_processed_qty > float(cur.pending_qty or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Insufficient CNC pending stock for {payload.pipe_diameter} ({payload.pipe_length}). Pending: {cur.pending_qty}.")
+
+    prev_pending = float(cur.pending_qty or 0)
+    cur.processed_qty = round(float(cur.processed_qty or 0) + payload.actual_processed_qty, 4)
+    cur.accepted_qty = round(float(cur.accepted_qty or 0) + payload.accepted_qty, 4)
+    cur.rejected_qty = round(float(cur.rejected_qty or 0) + payload.rejected_qty, 4)
+    cur.pending_qty = max(0.0, round(prev_pending - payload.actual_processed_qty, 4))
+
+    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
+    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, None)
+    size_label = f"{payload.pipe_diameter.strip()} / {payload.pipe_length.strip()}".strip(" /")
+
+    entry = MPCNCEntry(
+        production_date=payload.production_date,
+        shift_id=shift.id,
+        shift_name=shift.shift_name,
+        machine_id=machine.id,
+        machine_name=machine.machine_name,
+        machine_code=machine.machine_code,
+        pipe_size=size_label,
+        pipe_diameter=payload.pipe_diameter.strip(),
+        pipe_length=payload.pipe_length.strip(),
+        total_pending_qty=prev_pending,
+        actual_processed_qty=payload.actual_processed_qty,
+        accepted_qty=payload.accepted_qty,
+        rejected_qty=payload.rejected_qty,
+        rejection_reason=payload.rejection_reason,
+        operator_id=op_id,
+        operator_name=op_name,
+        incharge_id=inc_id,
+        incharge_name=inc_name,
+        remarks=payload.remarks,
+        created_by=_actor(user),
+    )
+    db.add(entry)
+
+    # Transfer ONLY accepted quantity to Painting Pending Stock
+    if payload.accepted_qty > 0:
+        nxt = _get_or_create_stage_stock(db, payload.pipe_diameter, payload.pipe_length, "painting")
+        nxt.received_qty = round(float(nxt.received_qty or 0) + payload.accepted_qty, 4)
+        nxt.pending_qty = round(float(nxt.pending_qty or 0) + payload.accepted_qty, 4)
+
+    db.commit()
+    return {"id": entry.id}
+
+
+# ---------------------------------------------------------------------------
+# STAGE 4: PAINTING -> transfers accepted to Ready for Dispatch
+# ---------------------------------------------------------------------------
+
+@router.get("/painting")
+def list_painting(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(MPPaintingEntry).order_by(MPPaintingEntry.painting_date.desc(), MPPaintingEntry.id.desc()).limit(200).all()
+    return [
+        {
+            "id": r.id,
+            "painting_date": str(r.painting_date),
+            "shift_id": r.shift_id,
+            "shift_name": r.shift_name,
+            "product_size": r.product_size,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_length": r.pipe_length,
+            "paint_type": r.paint_type,
+            "paint_colour": r.paint_colour,
+            "total_received_qty": r.total_received_qty,
+            "actual_painted_qty": r.actual_painted_qty,
+            "accepted_qty": r.accepted_qty,
+            "rejected_qty": r.rejected_qty,
+            "operator_name": r.operator_name,
+            "remarks": r.remarks,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/painting")
+def create_painting(payload: MPPaintingPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    shift = db.get(MPShift, payload.shift_id)
+    if not shift:
+        raise HTTPException(status_code=404, detail="Shift not found.")
+    if payload.actual_painted_qty <= 0:
+        raise HTTPException(status_code=422, detail="Actual painted quantity must be positive.")
+    if abs((payload.accepted_qty + payload.rejected_qty) - payload.actual_painted_qty) > 1e-4:
+        raise HTTPException(status_code=422, detail="Accepted + Rejected must equal Actual Painted Quantity.")
+
+    cur = _get_or_create_stage_stock(db, payload.pipe_diameter, payload.pipe_length, "painting")
+    if payload.actual_painted_qty > float(cur.pending_qty or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Insufficient Painting pending stock for {payload.pipe_diameter} ({payload.pipe_length}). Pending: {cur.pending_qty}.")
+
+    prev_pending = float(cur.pending_qty or 0)
+    cur.processed_qty = round(float(cur.processed_qty or 0) + payload.actual_painted_qty, 4)
+    cur.accepted_qty = round(float(cur.accepted_qty or 0) + payload.accepted_qty, 4)
+    cur.rejected_qty = round(float(cur.rejected_qty or 0) + payload.rejected_qty, 4)
+    cur.pending_qty = max(0.0, round(prev_pending - payload.actual_painted_qty, 4))
+
+    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
+    size_label = f"{payload.pipe_diameter.strip()} / {payload.pipe_length.strip()}".strip(" /")
+
+    entry = MPPaintingEntry(
+        painting_date=payload.painting_date,
+        shift_id=shift.id,
+        shift_name=shift.shift_name,
+        product_size=size_label,
+        pipe_diameter=payload.pipe_diameter.strip(),
+        pipe_length=payload.pipe_length.strip(),
+        paint_type=payload.paint_type,
+        paint_colour=payload.paint_colour,
+        total_received_qty=prev_pending,
+        actual_painted_qty=payload.actual_painted_qty,
+        accepted_qty=payload.accepted_qty,
+        rejected_qty=payload.rejected_qty,
+        operator_id=op_id,
+        operator_name=op_name,
+        remarks=payload.remarks,
+        created_by=_actor(user),
+    )
+    db.add(entry)
+
+    # Transfer ONLY painting-approved quantity to Ready for Dispatch Stock
+    if payload.accepted_qty > 0:
+        nxt = _get_or_create_stage_stock(db, payload.pipe_diameter, payload.pipe_length, "ready_dispatch")
+        nxt.received_qty = round(float(nxt.received_qty or 0) + payload.accepted_qty, 4)
+        nxt.accepted_qty = round(float(nxt.accepted_qty or 0) + payload.accepted_qty, 4)
+        nxt.pending_qty = round(float(nxt.pending_qty or 0) + payload.accepted_qty, 4)
+
+    db.commit()
+    return {"id": entry.id}
+
+
+# ---------------------------------------------------------------------------
+# STAGE 5: FINAL DISPATCH (only painting-approved ready_dispatch stock)
+# ---------------------------------------------------------------------------
+
+@router.get("/dispatches")
+def list_dispatches(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    rows = db.query(MPDispatch).order_by(MPDispatch.dispatch_date.desc(), MPDispatch.id.desc()).limit(200).all()
+    return [
+        {
+            "id": r.id,
+            "dispatch_date": str(r.dispatch_date),
+            "customer_name": r.customer_name,
+            "customer_po_number": r.customer_po_number,
+            "product_name": r.product_name,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_length": r.pipe_length,
+            "dispatch_qty": r.dispatch_qty,
+            "pending_qty": r.pending_qty,
+            "vehicle_number": r.vehicle_number,
+            "transporter_name": r.transporter_name,
+            "challan_number": r.challan_number,
+            "remarks": r.remarks,
+        }
+        for r in rows
+    ]
+
+
+@router.post("/dispatches")
+def create_dispatch(payload: MPDispatchPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    if payload.dispatch_qty <= 0:
+        raise HTTPException(status_code=422, detail="Dispatch quantity must be positive.")
+
+    cur = _get_or_create_stage_stock(db, payload.pipe_diameter, payload.pipe_length, "ready_dispatch")
+    if payload.dispatch_qty > float(cur.pending_qty or 0) + 1e-6:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Only painting-approved finished goods can be dispatched. Ready stock for {payload.pipe_diameter} ({payload.pipe_length}): {cur.pending_qty}.",
+        )
+
+    remaining = max(0.0, round(float(cur.pending_qty or 0) - payload.dispatch_qty, 4))
+    cur.dispatched_qty = round(float(cur.dispatched_qty or 0) + payload.dispatch_qty, 4)
+    cur.pending_qty = remaining
+
+    obj = MPDispatch(
+        dispatch_date=payload.dispatch_date,
+        customer_name=payload.customer_name.strip(),
+        customer_po_number=payload.customer_po_number,
+        product_name=payload.product_name.strip() or "Micropile",
+        pipe_diameter=payload.pipe_diameter.strip(),
+        pipe_length=payload.pipe_length.strip(),
+        dispatch_qty=payload.dispatch_qty,
+        pending_qty=remaining,
+        vehicle_number=payload.vehicle_number,
+        transporter_name=payload.transporter_name,
+        challan_number=payload.challan_number,
+        remarks=payload.remarks,
+        created_by=_actor(user),
+    )
+    db.add(obj)
+    db.commit()
+    return {"id": obj.id, "remaining_ready_qty": remaining}
+
+
+# ---------------------------------------------------------------------------
+# DASHBOARD
+# ---------------------------------------------------------------------------
+
+@router.get("/dashboard")
+def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _ensure_shifts(db)
+    rms = db.query(MPRawMaterial).all()
+    cuts = db.query(MPCuttingEntry).all()
+    thrds = db.query(MPThreadingEntry).all()
+    cncs = db.query(MPCNCEntry).all()
+    paints = db.query(MPPaintingEntry).all()
+    disps = db.query(MPDispatch).all()
+    machines = db.query(MPMachine).all()
+    stocks = db.query(MPStageStock).all()
+
+    total_rm_nos = sum(float(r.received_qty_nos or 0) for r in rms)
+    total_rm_kg = sum(float(r.total_weight_kg or 0) for r in rms)
+    avail_rm_nos = sum(float(r.available_qty_nos or 0) for r in rms)
+    avail_rm_kg = sum(float(r.available_weight_kg or 0) for r in rms)
+
+    cutting_acc = sum(float(r.accepted_qty or 0) for r in cuts)
+    threading_acc = sum(float(r.accepted_qty or 0) for r in thrds)
+    cnc_acc = sum(float(r.accepted_qty or 0) for r in cncs)
+    painting_acc = sum(float(r.accepted_qty or 0) for r in paints)
+    ready_dispatch = sum(float(s.pending_qty or 0) for s in stocks if s.stage == "ready_dispatch")
+    total_dispatched = sum(float(d.dispatch_qty or 0) for d in disps)
+    pending_prod = sum(float(s.pending_qty or 0) for s in stocks if s.stage in ("threading", "cnc", "painting"))
+    rejected_total = (
+        sum(float(r.rejected_qty or 0) for r in cuts)
+        + sum(float(r.rejected_qty or 0) for r in thrds)
+        + sum(float(r.rejected_qty or 0) for r in cncs)
+        + sum(float(r.rejected_qty or 0) for r in paints)
+    )
+    active_machines = sum(1 for m in machines if m.is_active and m.status in ("Running", "Idle"))
+    breakdown_machines = sum(1 for m in machines if m.status == "Breakdown")
+
+    # Machine-wise summary
+    machine_summary: dict[str, dict[str, Any]] = {}
+    for stage_label, items in (("Cutting", cuts), ("Threading", thrds), ("CNC", cncs)):
+        for r in items:
+            key = f"{r.machine_name} ({stage_label})"
+            entry = machine_summary.setdefault(key, {"machine": r.machine_name, "stage": stage_label, "accepted": 0.0, "rejected": 0.0})
+            entry["accepted"] += float(r.accepted_qty or 0)
+            entry["rejected"] += float(r.rejected_qty or 0)
+
+    # Shift-wise summary
+    shift_summary: dict[str, dict[str, float]] = {}
+    for items in (cuts, thrds, cncs, paints):
+        for r in items:
+            s_name = r.shift_name or "Unknown"
+            entry = shift_summary.setdefault(s_name, {"accepted": 0.0, "rejected": 0.0})
+            entry["accepted"] += float(r.accepted_qty or 0)
+            entry["rejected"] += float(r.rejected_qty or 0)
+
+    # Size-wise summary
+    size_summary: dict[str, dict[str, Any]] = {}
+    for s in stocks:
+        key = f"{s.pipe_diameter} / {s.pipe_length}".strip(" /")
+        entry = size_summary.setdefault(key, {"size": key, "threading": 0.0, "cnc": 0.0, "painting": 0.0, "ready_dispatch": 0.0, "dispatched": 0.0})
+        if s.stage in ("threading", "cnc", "painting", "ready_dispatch"):
+            entry[s.stage] += float(s.pending_qty or 0)
+        if s.stage == "ready_dispatch":
+            entry["dispatched"] += float(s.dispatched_qty or 0)
+
+    return {
+        "kpis": {
+            "total_rm_nos": round(total_rm_nos, 2),
+            "total_rm_kg": round(total_rm_kg, 2),
+            "avail_rm_nos": round(avail_rm_nos, 2),
+            "avail_rm_kg": round(avail_rm_kg, 2),
+            "cutting_production": round(cutting_acc, 2),
+            "threading_production": round(threading_acc, 2),
+            "cnc_production": round(cnc_acc, 2),
+            "painting_completed": round(painting_acc, 2),
+            "ready_for_dispatch": round(ready_dispatch, 2),
+            "total_dispatched": round(total_dispatched, 2),
+            "pending_production": round(pending_prod, 2),
+            "rejected_qty": round(rejected_total, 2),
+            "active_machines": active_machines,
+            "breakdown_machines": breakdown_machines,
+        },
+        "machine_summary": list(machine_summary.values()),
+        "shift_summary": [{"shift": k, **v} for k, v in shift_summary.items()],
+        "size_summary": list(size_summary.values()),
+    }
+
+
+# ---------------------------------------------------------------------------
+# REPORTS (13 reports + Excel export)
+# ---------------------------------------------------------------------------
+
+def _build_report(
+    report_type: str,
+    db: Session,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    machine_id: Optional[int] = None,
+    employee_id: Optional[int] = None,
+    shift_id: Optional[int] = None,
+    pipe_size: Optional[str] = None,
+) -> dict[str, Any]:
+    rt = report_type.strip().lower()
+    ps = pipe_size.strip().lower() if pipe_size else None
+
+    def _f_date(q, col):
+        if date_from:
+            q = q.filter(col >= date_from)
+        if date_to:
+            q = q.filter(col <= date_to)
+        return q
+
+    def _f_size(items):
+        if not ps:
+            return items
+        return [r for r in items if ps in f"{getattr(r, 'pipe_diameter', '')} {getattr(r, 'pipe_length', '')}".lower()]
+
+    if rt == "raw_material":
+        q = _f_date(db.query(MPRawMaterial), MPRawMaterial.received_date)
+        rows = _f_size(q.order_by(MPRawMaterial.received_date.desc()).all())
+        return {
+            "title": "Micropile Raw Material Received Report",
+            "columns": ["Date", "Batch No", "Material", "Pipe Type", "Dia", "Thickness", "Length", "Supplier", "Received (Nos)", "Weight (KG)", "Available (Nos)", "Available (KG)", "Status"],
+            "rows": [[str(r.received_date), r.batch_number, r.material_name, r.pipe_type, r.pipe_diameter, r.pipe_thickness, r.pipe_length, r.supplier_name, r.received_qty_nos, r.total_weight_kg, r.available_qty_nos, r.available_weight_kg, r.status] for r in rows],
+        }
+
+    if rt == "cutting":
+        q = _f_date(db.query(MPCuttingEntry), MPCuttingEntry.production_date)
+        if machine_id: q = q.filter(MPCuttingEntry.machine_id == machine_id)
+        if shift_id: q = q.filter(MPCuttingEntry.shift_id == shift_id)
+        if employee_id: q = q.filter((MPCuttingEntry.operator_id == employee_id) | (MPCuttingEntry.incharge_id == employee_id))
+        rows = _f_size(q.order_by(MPCuttingEntry.production_date.desc()).all())
+        return {
+            "title": "Micropile Cutting Production Report",
+            "columns": ["Date", "Shift", "Machine", "Batch", "Dia", "Cut Length", "Pipes Issued", "Weight Issued", "Pieces Cut", "Accepted", "Rejected", "Wastage", "Operator", "Incharge"],
+            "rows": [[str(r.production_date), r.shift_name, r.machine_name, r.batch_number, r.pipe_diameter, r.required_cutting_length, r.total_pipes_issued, r.total_weight_issued, r.total_pieces_cut, r.accepted_qty, r.rejected_qty, r.wastage, r.operator_name, r.incharge_name] for r in rows],
+        }
+
+    if rt == "threading":
+        q = _f_date(db.query(MPThreadingEntry), MPThreadingEntry.production_date)
+        if machine_id: q = q.filter(MPThreadingEntry.machine_id == machine_id)
+        if shift_id: q = q.filter(MPThreadingEntry.shift_id == shift_id)
+        if employee_id: q = q.filter((MPThreadingEntry.operator_id == employee_id) | (MPThreadingEntry.incharge_id == employee_id))
+        rows = _f_size(q.order_by(MPThreadingEntry.production_date.desc()).all())
+        return {
+            "title": "Micropile Threading Production Report",
+            "columns": ["Date", "Shift", "Machine", "Dia", "Length", "Thread Size", "Thread Len", "Received", "Processed", "Accepted", "Rejected", "Reason", "Operator", "Incharge"],
+            "rows": [[str(r.production_date), r.shift_name, r.machine_name, r.pipe_diameter, r.pipe_length, r.thread_size, r.thread_length, r.total_received_qty, r.actual_threading_qty, r.accepted_qty, r.rejected_qty, r.rejection_reason, r.operator_name, r.incharge_name] for r in rows],
+        }
+
+    if rt == "cnc":
+        q = _f_date(db.query(MPCNCEntry), MPCNCEntry.production_date)
+        if machine_id: q = q.filter(MPCNCEntry.machine_id == machine_id)
+        if shift_id: q = q.filter(MPCNCEntry.shift_id == shift_id)
+        if employee_id: q = q.filter((MPCNCEntry.operator_id == employee_id) | (MPCNCEntry.incharge_id == employee_id))
+        rows = _f_size(q.order_by(MPCNCEntry.production_date.desc()).all())
+        return {
+            "title": "Micropile CNC Production Report",
+            "columns": ["Date", "Shift", "Machine", "Pipe Size", "Pending Before", "Processed", "Accepted", "Rejected", "Reason", "Operator", "Incharge"],
+            "rows": [[str(r.production_date), r.shift_name, r.machine_name, r.pipe_size, r.total_pending_qty, r.actual_processed_qty, r.accepted_qty, r.rejected_qty, r.rejection_reason, r.operator_name, r.incharge_name] for r in rows],
+        }
+
+    if rt == "painting":
+        q = _f_date(db.query(MPPaintingEntry), MPPaintingEntry.painting_date)
+        if shift_id: q = q.filter(MPPaintingEntry.shift_id == shift_id)
+        if employee_id: q = q.filter(MPPaintingEntry.operator_id == employee_id)
+        rows = _f_size(q.order_by(MPPaintingEntry.painting_date.desc()).all())
+        return {
+            "title": "Micropile Painting Report",
+            "columns": ["Date", "Shift", "Product Size", "Paint Type", "Colour", "Received", "Painted", "Accepted", "Rejected", "Operator", "Remarks"],
+            "rows": [[str(r.painting_date), r.shift_name, r.product_size, r.paint_type, r.paint_colour, r.total_received_qty, r.actual_painted_qty, r.accepted_qty, r.rejected_qty, r.operator_name, r.remarks] for r in rows],
+        }
+
+    if rt == "machine":
+        summary: dict[tuple[str, str], list[float]] = {}
+        for st, model in (("Cutting", MPCuttingEntry), ("Threading", MPThreadingEntry), ("CNC", MPCNCEntry)):
+            q = _f_date(db.query(model), model.production_date)
+            if machine_id: q = q.filter(model.machine_id == machine_id)
+            if shift_id: q = q.filter(model.shift_id == shift_id)
+            for r in _f_size(q.all()):
+                k = (r.machine_name, st)
+                summary.setdefault(k, [0.0, 0.0])
+                summary[k][0] += float(r.accepted_qty or 0)
+                summary[k][1] += float(r.rejected_qty or 0)
+        return {
+            "title": "Micropile Machine-wise Production Report",
+            "columns": ["Machine", "Stage", "Accepted Qty", "Rejected Qty"],
+            "rows": [[k[0], k[1], round(v[0], 2), round(v[1], 2)] for k, v in sorted(summary.items())],
+        }
+
+    if rt == "shift":
+        summary_s: dict[tuple[str, str], list[float]] = {}
+        for st, model, dcol in (("Cutting", MPCuttingEntry, MPCuttingEntry.production_date), ("Threading", MPThreadingEntry, MPThreadingEntry.production_date), ("CNC", MPCNCEntry, MPCNCEntry.production_date), ("Painting", MPPaintingEntry, MPPaintingEntry.painting_date)):
+            q = _f_date(db.query(model), dcol)
+            if shift_id: q = q.filter(model.shift_id == shift_id)
+            for r in _f_size(q.all()):
+                k = (r.shift_name, st)
+                summary_s.setdefault(k, [0.0, 0.0])
+                summary_s[k][0] += float(r.accepted_qty or 0)
+                summary_s[k][1] += float(r.rejected_qty or 0)
+        return {
+            "title": "Micropile Shift-wise Production Report",
+            "columns": ["Shift", "Stage", "Accepted Qty", "Rejected Qty"],
+            "rows": [[k[0], k[1], round(v[0], 2), round(v[1], 2)] for k, v in sorted(summary_s.items())],
+        }
+
+    if rt == "employee":
+        summary_e: dict[tuple[str, str], list[float]] = {}
+        for st, model, dcol in (("Cutting", MPCuttingEntry, MPCuttingEntry.production_date), ("Threading", MPThreadingEntry, MPThreadingEntry.production_date), ("CNC", MPCNCEntry, MPCNCEntry.production_date), ("Painting", MPPaintingEntry, MPPaintingEntry.painting_date)):
+            q = _f_date(db.query(model), dcol)
+            if shift_id: q = q.filter(model.shift_id == shift_id)
+            if employee_id: q = q.filter(model.operator_id == employee_id)
+            for r in _f_size(q.all()):
+                k = (r.operator_name or "Unassigned", st)
+                summary_e.setdefault(k, [0.0, 0.0])
+                summary_e[k][0] += float(r.accepted_qty or 0)
+                summary_e[k][1] += float(r.rejected_qty or 0)
+        return {
+            "title": "Micropile Employee-wise Production Report",
+            "columns": ["Employee (Operator)", "Stage", "Accepted Qty", "Rejected Qty"],
+            "rows": [[k[0], k[1], round(v[0], 2), round(v[1], 2)] for k, v in sorted(summary_e.items())],
+        }
+
+    if rt == "rejection":
+        out = []
+        for st, model, dcol in (("Cutting", MPCuttingEntry, MPCuttingEntry.production_date), ("Threading", MPThreadingEntry, MPThreadingEntry.production_date), ("CNC", MPCNCEntry, MPCNCEntry.production_date), ("Painting", MPPaintingEntry, MPPaintingEntry.painting_date)):
+            q = _f_date(db.query(model), dcol).filter(model.rejected_qty > 0)
+            if shift_id: q = q.filter(model.shift_id == shift_id)
+            for r in _f_size(q.all()):
+                out.append([str(getattr(r, "production_date", None) or getattr(r, "painting_date", "")), st, r.shift_name, r.pipe_diameter, r.pipe_length, r.rejected_qty, getattr(r, "rejection_reason", "") or "", r.operator_name or ""])
+        return {
+            "title": "Micropile Rejection Report",
+            "columns": ["Date", "Stage", "Shift", "Dia", "Length", "Rejected Qty", "Reason", "Operator"],
+            "rows": out,
+        }
+
+    if rt == "wastage":
+        q = _f_date(db.query(MPCuttingEntry), MPCuttingEntry.production_date).filter(MPCuttingEntry.wastage > 0)
+        if machine_id: q = q.filter(MPCuttingEntry.machine_id == machine_id)
+        if shift_id: q = q.filter(MPCuttingEntry.shift_id == shift_id)
+        rows = _f_size(q.order_by(MPCuttingEntry.production_date.desc()).all())
+        return {
+            "title": "Micropile Wastage Report",
+            "columns": ["Date", "Shift", "Machine", "Batch", "Dia", "Pipes Issued", "Wastage", "Operator"],
+            "rows": [[str(r.production_date), r.shift_name, r.machine_name, r.batch_number, r.pipe_diameter, r.total_pipes_issued, r.wastage, r.operator_name] for r in rows],
+        }
+
+    if rt == "ready_dispatch":
+        rows = _f_size(db.query(MPStageStock).filter(MPStageStock.stage == "ready_dispatch", MPStageStock.pending_qty > 0).all())
+        return {
+            "title": "Micropile Ready for Dispatch Report",
+            "columns": ["Pipe Diameter", "Pipe Length", "Total Approved", "Dispatched", "Ready Qty"],
+            "rows": [[r.pipe_diameter, r.pipe_length, r.accepted_qty, r.dispatched_qty, r.pending_qty] for r in rows],
+        }
+
+    if rt == "dispatch":
+        q = _f_date(db.query(MPDispatch), MPDispatch.dispatch_date)
+        rows = _f_size(q.order_by(MPDispatch.dispatch_date.desc()).all())
+        return {
+            "title": "Micropile Dispatch Report",
+            "columns": ["Date", "Customer", "PO Number", "Product", "Dia", "Length", "Dispatched Qty", "Pending After", "Vehicle", "Transporter", "Challan"],
+            "rows": [[str(r.dispatch_date), r.customer_name, r.customer_po_number, r.product_name, r.pipe_diameter, r.pipe_length, r.dispatch_qty, r.pending_qty, r.vehicle_number, r.transporter_name, r.challan_number] for r in rows],
+        }
+
+    if rt == "finished_goods":
+        rows = _f_size(db.query(MPStageStock).filter(MPStageStock.stage == "ready_dispatch").all())
+        return {
+            "title": "Micropile Finished Goods Stock Report",
+            "columns": ["Pipe Diameter", "Pipe Length", "Painting Approved", "Dispatched", "Available Stock"],
+            "rows": [[r.pipe_diameter, r.pipe_length, r.accepted_qty, r.dispatched_qty, r.pending_qty] for r in rows],
+        }
+
+    raise HTTPException(status_code=404, detail=f"Unknown Micropile report type '{report_type}'.")
+
+
+@router.get("/reports/{report_type}")
+def get_report(
+    report_type: str,
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
+    machine_id: Optional[int] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
+    shift_id: Optional[int] = Query(default=None),
+    pipe_size: Optional[str] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    return _build_report(report_type, db, date_from, date_to, machine_id, employee_id, shift_id, pipe_size)
+
+
+@router.get("/reports/{report_type}/export/excel")
+def export_report_excel(
+    report_type: str,
+    date_from: Optional[date] = Query(default=None),
+    date_to: Optional[date] = Query(default=None),
+    machine_id: Optional[int] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
+    shift_id: Optional[int] = Query(default=None),
+    pipe_size: Optional[str] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    report = _build_report(report_type, db, date_from, date_to, machine_id, employee_id, shift_id, pipe_size)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = report["title"][:31]
+    cols = report["columns"]
+    max_col = max(1, len(cols))
+
+    ws.merge_cells(f"A1:{get_column_letter(max_col)}1")
+    t_cell = ws.cell(row=1, column=1, value=f"Rebar Couplers India Pvt. Ltd. — {report['title']}")
+    t_cell.font = Font(bold=True, size=13, color="0F172A")
+    t_cell.alignment = Alignment(horizontal="center", vertical="center")
+    ws.row_dimensions[1].height = 26
+
+    ws.append(cols)
+    hdr_row = ws.max_row
+    hdr_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
+    hdr_font = Font(bold=True, color="FFFFFF", size=10)
+    thin = Side(style="thin", color="CBD5E1")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+    for c_i in range(1, max_col + 1):
+        c = ws.cell(row=hdr_row, column=c_i)
+        c.fill = hdr_fill
+        c.font = hdr_font
+        c.border = border
+        c.alignment = Alignment(horizontal="center", vertical="center")
+
+    for r in report["rows"]:
+        ws.append(r)
+        cur = ws.max_row
+        for c_i in range(1, max_col + 1):
+            ws.cell(row=cur, column=c_i).border = border
+
+    for i in range(1, max_col + 1):
+        ws.column_dimensions[get_column_letter(i)].width = 18
+
+    return make_excel_response(wb, f"micropile_{report_type}_report.xlsx")

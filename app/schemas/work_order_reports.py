@@ -32,6 +32,9 @@ class WorkOrderSaleReportRow(BaseModel):
     id: int
     date: str
     invoice_number: Optional[str] = None
+    invoice_url: Optional[str] = None
+    e_way_bill_url: Optional[str] = None
+    delivery_challan_url: Optional[str] = None
     wo_number: str
     client_name: str
     subtotal: float = 0

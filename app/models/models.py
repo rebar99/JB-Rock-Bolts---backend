@@ -2037,3 +2037,819 @@ class StoreReportVerificationDateAudit(Base):
     changed_at = Column(DateTime, nullable=False, server_default=func.now())
 
 
+# ============================================================================
+# PRODUCTION MANAGEMENT WORKSPACE MODELS (Rebar Couplers India Pvt. Ltd.)
+# ============================================================================
+
+
+class ProdSetting(Base):
+    __tablename__ = "prod_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    setting_key = Column(String(100), nullable=False, unique=True, index=True)
+    setting_value = Column(Text, nullable=False, default="{}")
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdProductSize(Base):
+    __tablename__ = "prod_product_sizes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    product_name = Column(String(200), nullable=False, default="Rebar Coupler")
+    product_category = Column(String(150), nullable=False, default="Standard Coupler")
+    coupler_size = Column(String(80), nullable=False, unique=True, index=True)
+    required_rod_diameter = Column(String(80), nullable=False, default="")
+    cutting_length = Column(String(80), nullable=False, default="")
+    drilling_specs = Column(Text, nullable=True)
+    cnc_specs = Column(Text, nullable=True)
+    punching_specs = Column(Text, nullable=True)
+    description = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdMachine(Base):
+    __tablename__ = "prod_machines"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_name = Column(String(150), nullable=False, index=True)
+    machine_code = Column(String(80), nullable=False, unique=True, index=True)
+    machine_type = Column(String(100), nullable=False, index=True)  # Rod Cutting Machine, Drilling Machine, CNC Machine, Punching Machine
+    capacity = Column(String(120), nullable=True)
+    location = Column(String(150), nullable=True)
+    installation_date = Column(Date, nullable=True)
+    status = Column(String(50), nullable=False, default="Running")  # Running, Idle, Under Maintenance, Breakdown, Inactive
+    maintenance_details = Column(Text, nullable=True)
+    description = Column(Text, nullable=True)
+    daily_working_hours = Column(Float, nullable=False, default=8.0)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdShift(Base):
+    __tablename__ = "prod_shifts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    shift_name = Column(String(80), nullable=False, unique=True, index=True)  # Day Shift, Night Shift
+    start_time = Column(String(20), nullable=False, default="08:00")
+    end_time = Column(String(20), nullable=False, default="20:00")
+    incharge_employee_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    incharge_name = Column(String(150), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    is_closed = Column(Boolean, nullable=False, default=False)
+    last_closed_date = Column(Date, nullable=True)
+    closed_by = Column(String(150), nullable=True)
+    closed_at = Column(DateTime, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdEmployeeAssignment(Base):
+    __tablename__ = "prod_employee_assignments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=False, index=True)
+    employee_name = Column(String(150), nullable=False)
+    employee_code = Column(String(50), nullable=False)
+    designation = Column(String(120), nullable=True)
+    machine_id = Column(Integer, ForeignKey("prod_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    shift_id = Column(Integer, ForeignKey("prod_shifts.id"), nullable=False, index=True)
+    shift_name = Column(String(80), nullable=False)
+    role_type = Column(String(50), nullable=False, default="Operator")  # Operator, Helper, Supervisor
+    assigned_date = Column(Date, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdPlan(Base):
+    __tablename__ = "prod_plans"
+
+    id = Column(Integer, primary_key=True, index=True)
+    plan_number = Column(String(80), nullable=False, unique=True, index=True)
+    production_type = Column(String(30), nullable=False, default="stock")  # customer_order | stock
+    po_id = Column(Integer, ForeignKey("purchase_orders.id"), nullable=True, index=True)
+    po_line_item_id = Column(Integer, nullable=True)
+    customer_name = Column(String(200), nullable=True)
+    po_number = Column(String(100), nullable=True, index=True)
+    product_name = Column(String(200), nullable=False, default="Rebar Coupler")
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    target_quantity = Column(Float, nullable=False, default=0)
+    produced_quantity = Column(Float, nullable=False, default=0)
+    packed_quantity = Column(Float, nullable=False, default=0)
+    delivery_date = Column(Date, nullable=True)
+    start_date = Column(Date, nullable=True)
+    priority = Column(String(30), nullable=False, default="Normal")  # Low, Normal, High, Urgent
+    status = Column(String(40), nullable=False, default="Planned")  # Planned, In Progress, Completed, On Hold, Cancelled
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdRawMaterialBatch(Base):
+    __tablename__ = "prod_raw_material_batches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    store_item_id = Column(Integer, ForeignKey("store_purchase_items.id"), nullable=True, index=True)
+    material_name = Column(String(200), nullable=False)
+    material_grade = Column(String(100), nullable=True)
+    rod_diameter = Column(String(60), nullable=False)
+    rod_length = Column(String(60), nullable=True)
+    batch_number = Column(String(100), nullable=False, unique=True, index=True)
+    received_date = Column(Date, nullable=False)
+    total_rods_nos = Column(Float, nullable=False, default=0)
+    total_weight_kg = Column(Float, nullable=False, default=0)
+    issued_rods_nos = Column(Float, nullable=False, default=0)
+    issued_weight_kg = Column(Float, nullable=False, default=0)
+    consumed_rods_nos = Column(Float, nullable=False, default=0)
+    consumed_weight_kg = Column(Float, nullable=False, default=0)
+    wastage_kg = Column(Float, nullable=False, default=0)
+    available_rods_nos = Column(Float, nullable=False, default=0)
+    available_weight_kg = Column(Float, nullable=False, default=0)
+    status = Column(String(40), nullable=False, default="Available")  # Available, Partially Issued, Exhausted
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdRawMaterialIssue(Base):
+    __tablename__ = "prod_raw_material_issues"
+
+    id = Column(Integer, primary_key=True, index=True)
+    batch_id = Column(Integer, ForeignKey("prod_raw_material_batches.id"), nullable=False, index=True)
+    plan_id = Column(Integer, ForeignKey("prod_plans.id"), nullable=True, index=True)
+    machine_id = Column(Integer, ForeignKey("prod_machines.id"), nullable=True)
+    shift_id = Column(Integer, ForeignKey("prod_shifts.id"), nullable=True)
+    issue_date = Column(Date, nullable=False)
+    issued_rods_nos = Column(Float, nullable=False, default=0)
+    issued_weight_kg = Column(Float, nullable=False, default=0)
+    consumed_rods_nos = Column(Float, nullable=False, default=0)
+    consumed_weight_kg = Column(Float, nullable=False, default=0)
+    wastage_kg = Column(Float, nullable=False, default=0)
+    issued_by = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class ProdStageStock(Base):
+    __tablename__ = "prod_stage_stock"
+    __table_args__ = (UniqueConstraint("product_size_id", "stage", name="uq_prod_stage_size"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    stage = Column(String(50), nullable=False, index=True)
+    opening_qty = Column(Float, nullable=False, default=0)
+    received_qty = Column(Float, nullable=False, default=0)
+    processed_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    closing_qty = Column(Float, nullable=False, default=0)
+    pending_qty = Column(Float, nullable=False, default=0)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdStageStockLedger(Base):
+    __tablename__ = "prod_stage_stock_ledger"
+
+    id = Column(Integer, primary_key=True, index=True)
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    stage = Column(String(50), nullable=False, index=True)
+    tx_type = Column(String(40), nullable=False)  # IN, OUT, TRANSFER, REJECT, WASTAGE, CORRECTION, REWORK
+    qty_change = Column(Float, nullable=False, default=0)
+    balance_after = Column(Float, nullable=False, default=0)
+    reference_type = Column(String(50), nullable=True)
+    reference_id = Column(Integer, nullable=True)
+    machine_id = Column(Integer, nullable=True)
+    plan_id = Column(Integer, nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class ProdEntry(Base):
+    __tablename__ = "prod_entries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    entry_number = Column(String(80), nullable=False, unique=True, index=True)
+    stage = Column(String(30), nullable=False, index=True)  # cutting, drilling, cnc, punching
+    production_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("prod_shifts.id"), nullable=False, index=True)
+    shift_name = Column(String(80), nullable=False)
+    machine_id = Column(Integer, ForeignKey("prod_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    plan_id = Column(Integer, ForeignKey("prod_plans.id"), nullable=True, index=True)
+    production_type = Column(String(30), nullable=False, default="stock")  # customer_order | stock
+    po_id = Column(Integer, nullable=True)
+    po_number = Column(String(100), nullable=True)
+    customer_name = Column(String(200), nullable=True)
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    batch_id = Column(Integer, ForeignKey("prod_raw_material_batches.id"), nullable=True)
+    batch_number = Column(String(100), nullable=True)
+    rod_diameter = Column(String(60), nullable=True)
+    cutting_length = Column(String(60), nullable=True)
+    rods_issued_nos = Column(Float, nullable=False, default=0)
+    rod_weight_kg = Column(Float, nullable=False, default=0)
+    wastage_kg = Column(Float, nullable=False, default=0)
+    prev_pending_qty = Column(Float, nullable=False, default=0)
+    processed_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    rejection_reason = Column(String(250), nullable=True)
+    operator_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    operator_name = Column(String(150), nullable=True)
+    helper_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    helper_name = Column(String(150), nullable=True)
+    incharge_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    incharge_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, default="Saved")  # Saved, Approved, Locked
+    is_locked = Column(Boolean, nullable=False, default=False)
+    approved_by = Column(String(150), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdQualityInspection(Base):
+    __tablename__ = "prod_quality_inspections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    inspection_number = Column(String(80), nullable=False, unique=True, index=True)
+    inspection_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("prod_shifts.id"), nullable=False)
+    shift_name = Column(String(80), nullable=False)
+    machine_id = Column(Integer, ForeignKey("prod_machines.id"), nullable=True)
+    machine_name = Column(String(150), nullable=True)
+    plan_id = Column(Integer, ForeignKey("prod_plans.id"), nullable=True)
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    received_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    defect_type = Column(String(120), nullable=True)
+    actual_size = Column(String(80), nullable=True)
+    required_size = Column(String(80), nullable=True)
+    inspector_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    inspector_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, default="Saved")
+    is_locked = Column(Boolean, nullable=False, default=False)
+    approved_by = Column(String(150), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdRejection(Base):
+    __tablename__ = "prod_rejections"
+
+    id = Column(Integer, primary_key=True, index=True)
+    rejection_date = Column(Date, nullable=False, index=True)
+    stage = Column(String(50), nullable=False, index=True)
+    source_entry_id = Column(Integer, nullable=True)
+    machine_id = Column(Integer, nullable=True)
+    machine_name = Column(String(150), nullable=True)
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    batch_number = Column(String(100), nullable=True)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    defect_reason = Column(String(250), nullable=False)
+    employee_id = Column(Integer, nullable=True)
+    employee_name = Column(String(150), nullable=True)
+    shift_name = Column(String(80), nullable=True)
+    remarks = Column(Text, nullable=True)
+    rework_status = Column(String(40), nullable=False, default="Pending")  # Pending, Approved for Rework, Rework Completed, Scrap
+    rework_approved_by = Column(String(150), nullable=True)
+    rework_approved_at = Column(DateTime, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdPacking(Base):
+    __tablename__ = "prod_packing"
+
+    id = Column(Integer, primary_key=True, index=True)
+    packing_number = Column(String(80), nullable=False, unique=True, index=True)
+    packing_date = Column(Date, nullable=False, index=True)
+    plan_id = Column(Integer, ForeignKey("prod_plans.id"), nullable=True, index=True)
+    production_type = Column(String(30), nullable=False, default="stock")  # customer_order | stock
+    po_id = Column(Integer, nullable=True)
+    po_number = Column(String(100), nullable=True)
+    customer_name = Column(String(200), nullable=True)
+    product_name = Column(String(200), nullable=False, default="Rebar Coupler")
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    available_qty = Column(Float, nullable=False, default=0)
+    packed_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    box_quantity = Column(Integer, nullable=False, default=0)
+    pieces_per_box = Column(Integer, nullable=False, default=0)
+    packing_type = Column(String(80), nullable=False, default="Box")
+    employee_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    employee_name = Column(String(150), nullable=True)
+    batch_number = Column(String(100), nullable=True)
+    remarks = Column(Text, nullable=True)
+    status = Column(String(30), nullable=False, default="Saved")
+    is_locked = Column(Boolean, nullable=False, default=False)
+    approved_by = Column(String(150), nullable=True)
+    approved_at = Column(DateTime, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ProdMachineDowntime(Base):
+    __tablename__ = "prod_machine_downtime"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("prod_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    downtime_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("prod_shifts.id"), nullable=True)
+    shift_name = Column(String(80), nullable=True)
+    start_time = Column(String(20), nullable=False)
+    end_time = Column(String(20), nullable=False)
+    total_downtime_minutes = Column(Float, nullable=False, default=0)
+    breakdown_reason = Column(String(250), nullable=False)
+    maintenance_work = Column(Text, nullable=True)
+    responsible_person = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class ProdAuditLog(Base):
+    __tablename__ = "prod_audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    entity_type = Column(String(80), nullable=False, index=True)
+    entity_id = Column(Integer, nullable=True, index=True)
+    action = Column(String(40), nullable=False)
+    old_values_json = Column(Text, nullable=True)
+    new_values_json = Column(Text, nullable=True)
+    reason = Column(Text, nullable=True)
+    performed_by = Column(String(150), nullable=False)
+    performed_at = Column(DateTime, nullable=False, server_default=func.now())
+
+
+class ProdUserPermission(Base):
+    __tablename__ = "prod_user_permissions"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, unique=True, index=True)
+    prod_role = Column(String(50), nullable=False, default="machine_operator")  # admin, production_manager, machine_operator, quality_inspector, packing_operator
+    can_manage_machines = Column(Boolean, nullable=False, default=False)
+    can_manage_settings = Column(Boolean, nullable=False, default=False)
+    can_manage_shifts = Column(Boolean, nullable=False, default=False)
+    can_assign_employees = Column(Boolean, nullable=False, default=False)
+    can_create_plan = Column(Boolean, nullable=False, default=False)
+    can_enter_production = Column(Boolean, nullable=False, default=True)
+    can_quality_inspect = Column(Boolean, nullable=False, default=False)
+    can_packing = Column(Boolean, nullable=False, default=False)
+    can_approve_entries = Column(Boolean, nullable=False, default=False)
+    can_correct_entries = Column(Boolean, nullable=False, default=False)
+    can_view_reports = Column(Boolean, nullable=False, default=True)
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+# ===========================================================================
+# MICROPILE PRODUCTION WORKSPACE MODELS (Completely separate from Coupler)
+# ===========================================================================
+
+class MPMachine(Base):
+    __tablename__ = "mp_machines"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_name = Column(String(150), nullable=False)
+    machine_code = Column(String(60), nullable=False, unique=True, index=True)
+    category = Column(String(40), nullable=False, index=True)  # cutting, threading, cnc
+    capacity = Column(String(100), nullable=True)
+    location = Column(String(150), nullable=True)
+    installation_date = Column(Date, nullable=True)
+    status = Column(String(40), nullable=False, default="Running")  # Running, Idle, Under Maintenance, Breakdown, Inactive
+    maintenance_details = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class MPMachineMaintenance(Base):
+    __tablename__ = "mp_machine_maintenance"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("mp_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    maintenance_date = Column(Date, nullable=False, index=True)
+    issue_description = Column(Text, nullable=False)
+    action_taken = Column(Text, nullable=True)
+    downtime_minutes = Column(Float, nullable=False, default=0)
+    status = Column(String(40), nullable=False, default="Completed")
+    performed_by = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class MPShift(Base):
+    __tablename__ = "mp_shifts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    shift_name = Column(String(80), nullable=False, unique=True)
+    start_time = Column(String(20), nullable=False, default="08:00")
+    end_time = Column(String(20), nullable=False, default="20:00")
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class MPShiftAssignment(Base):
+    __tablename__ = "mp_shift_assignments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("mp_machines.id"), nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("mp_shifts.id"), nullable=False, index=True)
+    employee_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=False, index=True)
+    employee_name = Column(String(150), nullable=False)
+    role = Column(String(50), nullable=False, default="Operator")  # Operator, Shift Incharge
+    assigned_date = Column(Date, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class MPRawMaterial(Base):
+    __tablename__ = "mp_raw_materials"
+
+    id = Column(Integer, primary_key=True, index=True)
+    material_name = Column(String(200), nullable=False)
+    pipe_type = Column(String(100), nullable=True)
+    pipe_diameter = Column(String(60), nullable=False, index=True)
+    pipe_thickness = Column(String(60), nullable=True)
+    pipe_length = Column(String(60), nullable=False, default="6 mtr")
+    received_qty_nos = Column(Float, nullable=False, default=0)
+    total_weight_kg = Column(Float, nullable=False, default=0)
+    issued_qty_nos = Column(Float, nullable=False, default=0)
+    issued_weight_kg = Column(Float, nullable=False, default=0)
+    available_qty_nos = Column(Float, nullable=False, default=0)
+    available_weight_kg = Column(Float, nullable=False, default=0)
+    supplier_name = Column(String(200), nullable=True)
+    received_date = Column(Date, nullable=False, index=True)
+    batch_number = Column(String(100), nullable=False, unique=True, index=True)
+    status = Column(String(40), nullable=False, default="Available")  # Available, Partially Issued, Complete
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class MPStageStock(Base):
+    __tablename__ = "mp_stage_stock"
+    __table_args__ = (UniqueConstraint("pipe_diameter", "pipe_length", "stage", name="uq_mp_stage_size"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    pipe_diameter = Column(String(60), nullable=False, index=True)
+    pipe_length = Column(String(60), nullable=False, default="")
+    stage = Column(String(40), nullable=False, index=True)  # threading, cnc, painting, ready_dispatch
+    received_qty = Column(Float, nullable=False, default=0)
+    processed_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    dispatched_qty = Column(Float, nullable=False, default=0)
+    pending_qty = Column(Float, nullable=False, default=0)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class MPCuttingEntry(Base):
+    __tablename__ = "mp_cutting_entries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    production_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("mp_shifts.id"), nullable=False, index=True)
+    shift_name = Column(String(80), nullable=False)
+    machine_id = Column(Integer, ForeignKey("mp_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    machine_code = Column(String(60), nullable=True)
+    raw_material_id = Column(Integer, ForeignKey("mp_raw_materials.id"), nullable=False, index=True)
+    batch_number = Column(String(100), nullable=True)
+    pipe_diameter = Column(String(60), nullable=False, index=True)
+    pipe_thickness = Column(String(60), nullable=True)
+    pipe_length = Column(String(60), nullable=False, default="")
+    required_cutting_length = Column(String(60), nullable=False)
+    total_pipes_issued = Column(Float, nullable=False, default=0)
+    total_weight_issued = Column(Float, nullable=False, default=0)
+    total_pieces_cut = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    wastage = Column(Float, nullable=False, default=0)
+    operator_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    operator_name = Column(String(150), nullable=True)
+    incharge_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    incharge_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class MPThreadingEntry(Base):
+    __tablename__ = "mp_threading_entries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    production_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("mp_shifts.id"), nullable=False, index=True)
+    shift_name = Column(String(80), nullable=False)
+    machine_id = Column(Integer, ForeignKey("mp_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    pipe_diameter = Column(String(60), nullable=False, index=True)
+    pipe_length = Column(String(60), nullable=False, default="")
+    thread_size = Column(String(80), nullable=True)
+    thread_length = Column(String(80), nullable=True)
+    total_received_qty = Column(Float, nullable=False, default=0)
+    actual_threading_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    rejection_reason = Column(String(250), nullable=True)
+    operator_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    operator_name = Column(String(150), nullable=True)
+    incharge_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    incharge_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class MPCNCEntry(Base):
+    __tablename__ = "mp_cnc_entries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    production_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("mp_shifts.id"), nullable=False, index=True)
+    shift_name = Column(String(80), nullable=False)
+    machine_id = Column(Integer, ForeignKey("mp_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    machine_code = Column(String(60), nullable=True)
+    pipe_size = Column(String(100), nullable=False)
+    pipe_diameter = Column(String(60), nullable=False, index=True)
+    pipe_length = Column(String(60), nullable=False, default="")
+    total_pending_qty = Column(Float, nullable=False, default=0)
+    actual_processed_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    rejection_reason = Column(String(250), nullable=True)
+    operator_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    operator_name = Column(String(150), nullable=True)
+    incharge_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    incharge_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class MPPaintingEntry(Base):
+    __tablename__ = "mp_painting_entries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    painting_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("mp_shifts.id"), nullable=False, index=True)
+    shift_name = Column(String(80), nullable=False)
+    product_size = Column(String(100), nullable=False)
+    pipe_diameter = Column(String(60), nullable=False, index=True)
+    pipe_length = Column(String(60), nullable=False, default="")
+    paint_type = Column(String(100), nullable=True)
+    paint_colour = Column(String(80), nullable=True)
+    total_received_qty = Column(Float, nullable=False, default=0)
+    actual_painted_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    operator_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    operator_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+class MPDispatch(Base):
+    __tablename__ = "mp_dispatches"
+
+    id = Column(Integer, primary_key=True, index=True)
+    dispatch_date = Column(Date, nullable=False, index=True)
+    customer_name = Column(String(200), nullable=False)
+    customer_po_number = Column(String(100), nullable=True)
+    product_name = Column(String(200), nullable=False, default="Micropile")
+    pipe_diameter = Column(String(60), nullable=False, index=True)
+    pipe_length = Column(String(60), nullable=False, default="")
+    dispatch_qty = Column(Float, nullable=False, default=0)
+    pending_qty = Column(Float, nullable=False, default=0)
+    vehicle_number = Column(String(60), nullable=True)
+    transporter_name = Column(String(150), nullable=True)
+    challan_number = Column(String(100), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+
+
+
+
+# ===========================================================================
+# DCP ANCHOR PRODUCTION WORKSPACE MODELS (Separate from Coupler & Micropile)
+# ===========================================================================
+
+class DCPMachine(Base):
+    __tablename__ = "dcp_machines"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_name = Column(String(150), nullable=False)
+    machine_code = Column(String(60), nullable=False, unique=True, index=True)
+    category = Column(String(50), nullable=False, index=True)  # cutting, chemical_washing, zinc_coating, first_oven, green_epoxy, second_oven, pipe_filling, cement_grouting, packing
+    capacity = Column(String(100), nullable=True)
+    location = Column(String(150), nullable=True)
+    installation_date = Column(Date, nullable=True)
+    status = Column(String(40), nullable=False, default="Running")  # Running, Idle, Under Maintenance, Breakdown, Inactive
+    maintenance_details = Column(Text, nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class DCPMachineMaintenance(Base):
+    __tablename__ = "dcp_machine_maintenance"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("dcp_machines.id"), nullable=False, index=True)
+    machine_name = Column(String(150), nullable=False)
+    maintenance_date = Column(Date, nullable=False, index=True)
+    issue_description = Column(Text, nullable=False)
+    action_taken = Column(Text, nullable=True)
+    downtime_minutes = Column(Float, nullable=False, default=0)
+    status = Column(String(40), nullable=False, default="Completed")
+    performed_by = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class DCPShift(Base):
+    __tablename__ = "dcp_shifts"
+
+    id = Column(Integer, primary_key=True, index=True)
+    shift_name = Column(String(80), nullable=False, unique=True)
+    start_time = Column(String(20), nullable=False, default="08:00")
+    end_time = Column(String(20), nullable=False, default="20:00")
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class DCPShiftAssignment(Base):
+    __tablename__ = "dcp_shift_assignments"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("dcp_machines.id"), nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("dcp_shifts.id"), nullable=False, index=True)
+    employee_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=False, index=True)
+    employee_name = Column(String(150), nullable=False)
+    role = Column(String(50), nullable=False, default="Operator")  # Operator, Helper, Shift Incharge
+    assigned_date = Column(Date, nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class DCPSettings(Base):
+    __tablename__ = "dcp_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    key = Column(String(80), nullable=False, unique=True, index=True)
+    value_json = Column(Text, nullable=False, default="{}")
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class DCPAuditLog(Base):
+    __tablename__ = "dcp_audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    entity_type = Column(String(80), nullable=False, index=True)
+    entity_id = Column(Integer, nullable=True, index=True)
+    action = Column(String(40), nullable=False)
+    details_json = Column(Text, nullable=True)
+    performed_by = Column(String(150), nullable=False)
+    performed_at = Column(DateTime, nullable=False, server_default=func.now())
+
+
+class DCPRawMaterial(Base):
+    __tablename__ = "dcp_raw_materials"
+
+    id = Column(Integer, primary_key=True, index=True)
+    material_name = Column(String(200), nullable=False)
+    material_type = Column(String(100), nullable=True)
+    material_grade = Column(String(100), nullable=True)
+    material_diameter = Column(String(60), nullable=False, index=True)
+    material_length = Column(String(60), nullable=False, default="6 mtr")
+    material_thickness = Column(String(60), nullable=True)
+    received_qty_nos = Column(Float, nullable=False, default=0)
+    total_weight_kg = Column(Float, nullable=False, default=0)
+    issued_qty_nos = Column(Float, nullable=False, default=0)
+    issued_weight_kg = Column(Float, nullable=False, default=0)
+    available_qty_nos = Column(Float, nullable=False, default=0)
+    available_weight_kg = Column(Float, nullable=False, default=0)
+    supplier_name = Column(String(200), nullable=True)
+    received_date = Column(Date, nullable=False, index=True)
+    batch_number = Column(String(100), nullable=False, unique=True, index=True)
+    status = Column(String(40), nullable=False, default="Available")  # Available, Partially Issued, Complete
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class DCPStageStock(Base):
+    __tablename__ = "dcp_stage_stock"
+    __table_args__ = (UniqueConstraint("product_size", "batch_number", "stage", name="uq_dcp_stage_size_batch"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    product_size = Column(String(100), nullable=False, index=True)
+    batch_number = Column(String(100), nullable=False, default="", index=True)
+    stage = Column(String(40), nullable=False, index=True)
+    received_qty = Column(Float, nullable=False, default=0)
+    processed_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    pending_qty = Column(Float, nullable=False, default=0)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class DCPStageEntry(Base):
+    __tablename__ = "dcp_stage_entries"
+
+    id = Column(Integer, primary_key=True, index=True)
+    stage = Column(String(40), nullable=False, index=True)  # cutting, chemical_washing, zinc_coating, first_oven, green_epoxy, second_oven, pipe_filling, cement_grouting, packing
+    production_date = Column(Date, nullable=False, index=True)
+    shift_id = Column(Integer, ForeignKey("dcp_shifts.id"), nullable=False, index=True)
+    shift_name = Column(String(80), nullable=False)
+    machine_id = Column(Integer, ForeignKey("dcp_machines.id"), nullable=True, index=True)
+    machine_name = Column(String(150), nullable=True)
+    raw_material_id = Column(Integer, ForeignKey("dcp_raw_materials.id"), nullable=True, index=True)
+    product_size = Column(String(100), nullable=False, index=True)
+    batch_number = Column(String(100), nullable=False, default="", index=True)
+    # Core qty tracking
+    received_qty = Column(Float, nullable=False, default=0)
+    processed_qty = Column(Float, nullable=False, default=0)
+    accepted_qty = Column(Float, nullable=False, default=0)
+    rejected_qty = Column(Float, nullable=False, default=0)
+    wastage_kg = Column(Float, nullable=False, default=0)
+    # Consumables tracking
+    chemical_consumption = Column(Float, nullable=False, default=0)
+    zinc_consumption_kg = Column(Float, nullable=False, default=0)
+    epoxy_consumption_kg = Column(Float, nullable=False, default=0)
+    cement_consumption_kg = Column(Float, nullable=False, default=0)
+    # Stage-specific metadata (JSON)
+    extra_json = Column(Text, nullable=True)
+    # Employees
+    operator_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    operator_name = Column(String(150), nullable=True)
+    incharge_id = Column(Integer, ForeignKey("hr_employees.id"), nullable=True)
+    incharge_name = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())

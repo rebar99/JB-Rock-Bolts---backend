@@ -15,6 +15,7 @@ class AccessUpdate(BaseModel):
     store_purchase: str
     accounts: str = "none"
     hr: str = "none"
+    production: str = "none"
     is_super_admin: bool = False
 
 
@@ -34,9 +35,9 @@ class HRCategoryAccessUpdate(BaseModel):
 def access_map(user: User) -> Dict[str, str]:
     # Super Admin always has admin access to all applications
     if user.is_super_admin:
-        return {"marketing": "admin", "store_purchase": "admin", "accounts": "admin", "hr": "admin"}
+        return {"marketing": "admin", "store_purchase": "admin", "accounts": "admin", "hr": "admin", "production": "admin"}
     # Default to "none" — access is only granted when an explicit row exists.
-    result = {"marketing": "none", "store_purchase": "none", "accounts": "none", "hr": "none"}
+    result = {"marketing": "none", "store_purchase": "none", "accounts": "none", "hr": "none", "production": "none"}
     for item in user.application_access:
         result[item.application.code] = item.role
     return result
@@ -74,6 +75,7 @@ def update_access(user_id: int, payload: AccessUpdate, actor: User = Depends(req
         raise HTTPException(status_code=422, detail="Role must be user or admin.")
     accounts_role = payload.accounts if payload.accounts in VALID_ROLES else None
     hr_role = payload.hr if payload.hr in VALID_ROLES else None
+    production_role = payload.production if payload.production in VALID_ROLES else None
     user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
@@ -106,6 +108,16 @@ def update_access(user_id: int, payload: AccessUpdate, actor: User = Depends(req
             hr_row.role = hr_role
     elif not hr_role and "hr" in apps:
         db.query(ApplicationAccess).filter_by(user_id=user.id, application_id=apps["hr"].id).delete()
+    # Handle production access
+    if production_role and "production" in apps:
+        prod_row = db.query(ApplicationAccess).filter_by(user_id=user.id, application_id=apps["production"].id).first()
+        if not prod_row:
+            prod_row = ApplicationAccess(user_id=user.id, application_id=apps["production"].id, role=production_role)
+            db.add(prod_row)
+        else:
+            prod_row.role = production_role
+    elif not production_role and "production" in apps:
+        db.query(ApplicationAccess).filter_by(user_id=user.id, application_id=apps["production"].id).delete()
     user.is_super_admin = payload.is_super_admin
     db.commit(); db.refresh(user)
     return serialize_user(user)

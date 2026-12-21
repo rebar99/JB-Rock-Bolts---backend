@@ -19,6 +19,9 @@ class ReportRow(BaseModel):
     po_number: Optional[str]
     invoice_number: Optional[str]
     e_way_bill_no: Optional[str] = None
+    invoice_url: Optional[str] = None
+    e_way_bill_url: Optional[str] = None
+    delivery_challan_url: Optional[str] = None
     price: float
     subtotal: float = 0
     gst_amount: float = 0

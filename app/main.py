@@ -41,6 +41,10 @@ from app.routers import store_report_signatures
 from app.routers import accounts
 from app.routers import hr
 from app.routers import data_verification
+from app.routers import production
+from app.routers import production_reports
+from app.routers import micropile
+from app.routers import dcp_anchor
 
 logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
@@ -1109,7 +1113,7 @@ async def lifespan(app: FastAPI):
     try:
         from app.models.models import Application, ApplicationAccess, User
         from app.config import settings
-        for name, code in [("Marketing", "marketing"), ("Store Purchase", "store_purchase"), ("Accounts", "accounts"), ("HR Department", "hr")]:
+        for name, code in [("Marketing", "marketing"), ("Store Purchase", "store_purchase"), ("Accounts", "accounts"), ("HR Department", "hr"), ("Production Department", "production")]:
             if not db.query(Application).filter_by(code=code).first():
                 db.add(Application(name=name, code=code))
         db.commit()
@@ -1419,6 +1423,7 @@ async def enforce_marketing_application_access(request, call_next):
         or path == "/api/users"
         or path.startswith("/api/application-access")
         or path.startswith("/api/hr")
+        or path.startswith("/api/production")
         or path.startswith("/api/documents/employee")
         or is_store_request
         or request.method == "OPTIONS"
@@ -1660,6 +1665,10 @@ app.include_router(store_report_signatures.router)
 app.include_router(accounts.router)
 app.include_router(hr.router)
 app.include_router(data_verification.router)
+app.include_router(production.router)
+app.include_router(production_reports.router)
+app.include_router(micropile.router)
+app.include_router(dcp_anchor.router)
 
 
 @app.get("/", tags=["Health"])
