@@ -728,6 +728,7 @@ def get_report(
             client_name=s.client_name,
             product=s.items_display,
             location=s.project or "—",
+            po_id=po.id if po else getattr(s, 'po_id', None),
             po_number=s.po_number,
             invoice_number=s.invoice_number,
             e_way_bill_no=s.e_way_bill_no,

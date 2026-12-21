@@ -192,6 +192,7 @@ def get_work_order_sales_report(
             invoice_url=s.invoice_url,
             e_way_bill_url=s.e_way_bill_url,
             delivery_challan_url=s.delivery_challan_url,
+            wo_id=getattr(s, 'wo_id', None),
             wo_number=s.wo_number,
             client_name=s.client_name,
             subtotal=round(taxable_amount, 2),

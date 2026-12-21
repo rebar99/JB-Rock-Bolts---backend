@@ -16,6 +16,7 @@ class ReportRow(BaseModel):
     client_name: str
     product: str
     location: Optional[str]
+    po_id: Optional[int] = None
     po_number: Optional[str]
     invoice_number: Optional[str]
     e_way_bill_no: Optional[str] = None
