@@ -2536,6 +2536,21 @@ class MPRawMaterial(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class MPRawMaterialIssue(Base):
+    __tablename__ = "mp_raw_material_issues"
+
+    id = Column(Integer, primary_key=True, index=True)
+    raw_material_id = Column(Integer, ForeignKey("mp_raw_materials.id"), nullable=False, index=True)
+    machine_id = Column(Integer, ForeignKey("mp_machines.id"), nullable=True)
+    shift_id = Column(Integer, ForeignKey("mp_shifts.id"), nullable=True)
+    issue_date = Column(Date, nullable=False, index=True)
+    issued_qty_nos = Column(Float, nullable=False, default=0)
+    issued_weight_kg = Column(Float, nullable=False, default=0)
+    issued_by = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class MPStageStock(Base):
     __tablename__ = "mp_stage_stock"
     __table_args__ = (UniqueConstraint("pipe_diameter", "pipe_length", "stage", name="uq_mp_stage_size"),)
@@ -2805,6 +2820,21 @@ class DCPRawMaterial(Base):
     updated_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class DCPRawMaterialIssue(Base):
+    __tablename__ = "dcp_raw_material_issues"
+
+    id = Column(Integer, primary_key=True, index=True)
+    raw_material_id = Column(Integer, ForeignKey("dcp_raw_materials.id"), nullable=False, index=True)
+    machine_id = Column(Integer, ForeignKey("dcp_machines.id"), nullable=True)
+    shift_id = Column(Integer, ForeignKey("dcp_shifts.id"), nullable=True)
+    issue_date = Column(Date, nullable=False, index=True)
+    issued_qty_nos = Column(Float, nullable=False, default=0)
+    issued_weight_kg = Column(Float, nullable=False, default=0)
+    issued_by = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
 
 
 class DCPStageStock(Base):

@@ -17,6 +17,7 @@ from app.models.models import (
     DCPMachine,
     DCPMachineMaintenance,
     DCPRawMaterial,
+    DCPRawMaterialIssue,
     DCPSettings,
     DCPShift,
     DCPShiftAssignment,
@@ -555,6 +556,122 @@ def update_raw_material(rm_id: int, payload: DCPRawMaterialPayload, user: User =
     _audit(db, "DCPRawMaterial", obj.id, "UPDATE", user, payload.model_dump())
     db.commit()
     return {"id": obj.id}
+
+
+class DCPRawMaterialIssuePayload(BaseModel):
+    raw_material_id: int
+    machine_id: Optional[int] = None
+    shift_id: Optional[int] = None
+    issue_date: date
+    issued_qty_nos: float
+    issued_weight_kg: float = 0.0
+    remarks: Optional[str] = None
+
+
+@router.get("/raw-materials/issues")
+def list_raw_material_issues(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    issues = db.query(DCPRawMaterialIssue).order_by(DCPRawMaterialIssue.issue_date.desc(), DCPRawMaterialIssue.id.desc()).all()
+    batches = {b.id: b for b in db.query(DCPRawMaterial).all()}
+    machines = {m.id: m.machine_name for m in db.query(DCPMachine).all()}
+    shifts = {s.id: s.shift_name for s in db.query(DCPShift).all()}
+    return [
+        {
+            "id": iss.id,
+            "raw_material_id": iss.raw_material_id,
+            "batch_number": batches[iss.raw_material_id].batch_number if iss.raw_material_id in batches else None,
+            "material_name": batches[iss.raw_material_id].material_name if iss.raw_material_id in batches else None,
+            "material_diameter": batches[iss.raw_material_id].material_diameter if iss.raw_material_id in batches else None,
+            "machine_id": iss.machine_id,
+            "machine_name": machines.get(iss.machine_id) if iss.machine_id else None,
+            "shift_id": iss.shift_id,
+            "shift_name": shifts.get(iss.shift_id) if iss.shift_id else None,
+            "issue_date": str(iss.issue_date),
+            "issued_qty_nos": iss.issued_qty_nos,
+            "issued_weight_kg": iss.issued_weight_kg,
+            "issued_by": iss.issued_by,
+            "remarks": iss.remarks,
+        }
+        for iss in issues
+    ]
+
+
+@router.post("/raw-materials/issue")
+def issue_raw_material(payload: DCPRawMaterialIssuePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    batch = db.get(DCPRawMaterial, payload.raw_material_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Raw material batch not found.")
+    if payload.issued_qty_nos <= 0 or payload.issued_weight_kg < 0:
+        raise HTTPException(status_code=422, detail="Issue Qty (Nos) must be positive and weight (KG) cannot be negative.")
+    if payload.issued_qty_nos > float(batch.available_qty_nos or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Cannot issue {payload.issued_qty_nos} Nos; only {batch.available_qty_nos} Nos available.")
+    if payload.issued_weight_kg > 0 and payload.issued_weight_kg > float(batch.available_weight_kg or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Cannot issue {payload.issued_weight_kg} KG; only {batch.available_weight_kg} KG available.")
+
+    batch.issued_qty_nos = round(float(batch.issued_qty_nos or 0) + payload.issued_qty_nos, 4)
+    batch.issued_weight_kg = round(float(batch.issued_weight_kg or 0) + payload.issued_weight_kg, 4)
+    batch.available_qty_nos = max(0.0, round(float(batch.available_qty_nos or 0) - payload.issued_qty_nos, 4))
+    batch.available_weight_kg = max(0.0, round(float(batch.available_weight_kg or 0) - payload.issued_weight_kg, 4))
+    batch.status = "Complete" if batch.available_qty_nos <= 0 else "Partially Issued"
+    batch.updated_by = _actor(user)
+
+    iss = DCPRawMaterialIssue(
+        raw_material_id=batch.id,
+        machine_id=payload.machine_id,
+        shift_id=payload.shift_id,
+        issue_date=payload.issue_date,
+        issued_qty_nos=payload.issued_qty_nos,
+        issued_weight_kg=payload.issued_weight_kg,
+        issued_by=_actor(user),
+        remarks=payload.remarks,
+    )
+    db.add(iss)
+    db.flush()
+    _audit(db, "DCPRawMaterialIssue", iss.id, "CREATE", user, payload.model_dump())
+    db.commit()
+    return {"id": iss.id, "available_qty_nos": batch.available_qty_nos, "available_weight_kg": batch.available_weight_kg}
+
+
+@router.put("/raw-materials/issue/{issue_id}")
+def update_raw_material_issue(issue_id: int, payload: DCPRawMaterialIssuePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    iss = db.get(DCPRawMaterialIssue, issue_id)
+    if not iss:
+        raise HTTPException(status_code=404, detail="Issued raw material record not found.")
+    if payload.issued_qty_nos <= 0 or payload.issued_weight_kg < 0:
+        raise HTTPException(status_code=422, detail="Issue Qty (Nos) must be positive and weight (KG) cannot be negative.")
+
+    old_batch = db.get(DCPRawMaterial, iss.raw_material_id)
+    if old_batch:
+        old_batch.issued_qty_nos = max(0.0, round(float(old_batch.issued_qty_nos or 0) - float(iss.issued_qty_nos or 0), 4))
+        old_batch.issued_weight_kg = max(0.0, round(float(old_batch.issued_weight_kg or 0) - float(iss.issued_weight_kg or 0), 4))
+        old_batch.available_qty_nos = round(float(old_batch.received_qty_nos or 0) - old_batch.issued_qty_nos, 4)
+        old_batch.available_weight_kg = round(float(old_batch.total_weight_kg or 0) - old_batch.issued_weight_kg, 4)
+        old_batch.status = "Complete" if old_batch.available_qty_nos <= 0 else ("Available" if old_batch.issued_qty_nos <= 0 else "Partially Issued")
+
+    new_batch = db.get(DCPRawMaterial, payload.raw_material_id) if payload.raw_material_id != iss.raw_material_id else old_batch
+    if not new_batch:
+        raise HTTPException(status_code=404, detail="Target raw material batch not found.")
+    if payload.issued_qty_nos > float(new_batch.available_qty_nos or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Cannot issue {payload.issued_qty_nos} Nos; only {new_batch.available_qty_nos} Nos available.")
+    if payload.issued_weight_kg > 0 and payload.issued_weight_kg > float(new_batch.available_weight_kg or 0) + 1e-6:
+        raise HTTPException(status_code=422, detail=f"Cannot issue {payload.issued_weight_kg} KG; only {new_batch.available_weight_kg} KG available.")
+
+    new_batch.issued_qty_nos = round(float(new_batch.issued_qty_nos or 0) + payload.issued_qty_nos, 4)
+    new_batch.issued_weight_kg = round(float(new_batch.issued_weight_kg or 0) + payload.issued_weight_kg, 4)
+    new_batch.available_qty_nos = max(0.0, round(float(new_batch.received_qty_nos or 0) - new_batch.issued_qty_nos, 4))
+    new_batch.available_weight_kg = max(0.0, round(float(new_batch.total_weight_kg or 0) - new_batch.issued_weight_kg, 4))
+    new_batch.status = "Complete" if new_batch.available_qty_nos <= 0 else "Partially Issued"
+    new_batch.updated_by = _actor(user)
+
+    iss.raw_material_id = new_batch.id
+    iss.machine_id = payload.machine_id
+    iss.shift_id = payload.shift_id
+    iss.issue_date = payload.issue_date
+    iss.issued_qty_nos = payload.issued_qty_nos
+    iss.issued_weight_kg = payload.issued_weight_kg
+    iss.remarks = payload.remarks
+    _audit(db, "DCPRawMaterialIssue", iss.id, "UPDATE", user, payload.model_dump())
+    db.commit()
+    return {"id": iss.id}
 
 
 # ---------------------------------------------------------------------------

@@ -38,7 +38,7 @@ from app.utils.auth import application_role, get_current_user, require_super_adm
 router = APIRouter(prefix="/api/production", tags=["Production Management"])
 
 DEFAULT_SETTINGS = {
-    "product_categories": ["Standard Coupler", "Transition Coupler", "Positional Coupler", "Weldable Coupler"],
+    "product_categories": ["Standard Coupler", "Non Standard Coupler"],
     "machine_categories": ["Rod Cutting Machine", "Drilling Machine", "CNC Machine", "Punching Machine"],
     "rejection_reasons": [
         "Size Not OK",
@@ -1233,6 +1233,26 @@ def create_raw_material_batch(payload: RawMaterialBatchPayload, user: User = Dep
     _log_audit(db, "ProdRawMaterialBatch", obj.id, "CREATE", user, new_values=payload.model_dump())
     db.commit()
     return {"id": obj.id, "batch_number": obj.batch_number}
+
+
+@router.delete("/raw-materials/{batch_id}")
+def delete_raw_material_batch(batch_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    batch = db.get(ProdRawMaterialBatch, batch_id)
+    if not batch:
+        raise HTTPException(status_code=404, detail="Raw material batch not found.")
+
+    old_vals = {
+        "batch_number": batch.batch_number,
+        "material_name": batch.material_name,
+        "total_rods_nos": batch.total_rods_nos,
+        "total_weight_kg": batch.total_weight_kg,
+    }
+    db.query(ProdEntry).filter(ProdEntry.batch_id == batch_id).update({ProdEntry.batch_id: None}, synchronize_session=False)
+    db.query(ProdRawMaterialIssue).filter(ProdRawMaterialIssue.batch_id == batch_id).delete(synchronize_session=False)
+    db.delete(batch)
+    _log_audit(db, "ProdRawMaterialBatch", batch_id, "DELETE", user, old_values=old_vals)
+    db.commit()
+    return {"message": f"Raw material batch '{old_vals['batch_number']}' deleted."}
 
 
 @router.post("/raw-materials/issue")
