@@ -989,14 +989,51 @@ def create_dispatch(payload: MPDispatchPayload, user: User = Depends(get_current
 # ---------------------------------------------------------------------------
 
 @router.get("/dashboard")
-def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_dashboard(
+    mode: Optional[str] = Query(default=None),
+    target_date: Optional[date] = Query(default=None),
+    month: Optional[int] = Query(default=None, ge=1, le=12),
+    year: Optional[int] = Query(default=None, ge=2000, le=2100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from calendar import monthrange
+
     _ensure_shifts(db)
+    start_d: Optional[date] = None
+    end_d: Optional[date] = None
+    today = date.today()
+    if mode or target_date or month or year:
+        m_norm = (mode or "day").strip().lower()
+        if m_norm == "year":
+            y = year or (target_date.year if target_date else today.year)
+            start_d, end_d = date(y, 1, 1), date(y, 12, 31)
+        elif m_norm == "month":
+            y = year or (target_date.year if target_date else today.year)
+            m = month or (target_date.month if target_date else today.month)
+            start_d, end_d = date(y, m, 1), date(y, m, monthrange(y, m)[1])
+        else:
+            d = target_date or today
+            start_d, end_d = d, d
+
     rms = db.query(MPRawMaterial).all()
-    cuts = db.query(MPCuttingEntry).all()
-    thrds = db.query(MPThreadingEntry).all()
-    cncs = db.query(MPCNCEntry).all()
-    paints = db.query(MPPaintingEntry).all()
-    disps = db.query(MPDispatch).all()
+    cuts_q = db.query(MPCuttingEntry)
+    thrds_q = db.query(MPThreadingEntry)
+    cncs_q = db.query(MPCNCEntry)
+    paints_q = db.query(MPPaintingEntry)
+    disps_q = db.query(MPDispatch)
+    if start_d and end_d:
+        cuts_q = cuts_q.filter(MPCuttingEntry.production_date >= start_d, MPCuttingEntry.production_date <= end_d)
+        thrds_q = thrds_q.filter(MPThreadingEntry.production_date >= start_d, MPThreadingEntry.production_date <= end_d)
+        cncs_q = cncs_q.filter(MPCNCEntry.production_date >= start_d, MPCNCEntry.production_date <= end_d)
+        paints_q = paints_q.filter(MPPaintingEntry.production_date >= start_d, MPPaintingEntry.production_date <= end_d)
+        disps_q = disps_q.filter(MPDispatch.dispatch_date >= start_d, MPDispatch.dispatch_date <= end_d)
+
+    cuts = cuts_q.all()
+    thrds = thrds_q.all()
+    cncs = cncs_q.all()
+    paints = paints_q.all()
+    disps = disps_q.all()
     machines = db.query(MPMachine).all()
     stocks = db.query(MPStageStock).all()
 

@@ -2279,13 +2279,46 @@ def list_audit_logs(entity_type: Optional[str] = None, user: User = Depends(get_
 
 
 @router.get("/dashboard")
-def production_dashboard(target_date: Optional[date] = None, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    _ensure_defaults(db)
-    d = target_date or date.today()
+def production_dashboard(
+    target_date: Optional[date] = None,
+    mode: str = "day",
+    month: Optional[int] = Query(default=None, ge=1, le=12),
+    year: Optional[int] = Query(default=None, ge=2000, le=2100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from calendar import monthrange
 
-    today_entries = db.query(ProdEntry).filter(ProdEntry.production_date == d).all()
-    today_qi = db.query(ProdQualityInspection).filter(ProdQualityInspection.inspection_date == d).all()
-    today_pack = db.query(ProdPacking).filter(ProdPacking.packing_date == d).all()
+    _ensure_defaults(db)
+    today = date.today()
+    m_norm = (mode or "day").strip().lower()
+    if m_norm == "year":
+        y = year or (target_date.year if target_date else today.year)
+        start_d, end_d = date(y, 1, 1), date(y, 12, 31)
+    elif m_norm == "month":
+        y = year or (target_date.year if target_date else today.year)
+        m = month or (target_date.month if target_date else today.month)
+        start_d, end_d = date(y, m, 1), date(y, m, monthrange(y, m)[1])
+    else:
+        m_norm = "day"
+        d = target_date or today
+        start_d, end_d = d, d
+
+    today_entries = (
+        db.query(ProdEntry)
+        .filter(ProdEntry.production_date >= start_d, ProdEntry.production_date <= end_d)
+        .all()
+    )
+    today_qi = (
+        db.query(ProdQualityInspection)
+        .filter(ProdQualityInspection.inspection_date >= start_d, ProdQualityInspection.inspection_date <= end_d)
+        .all()
+    )
+    today_pack = (
+        db.query(ProdPacking)
+        .filter(ProdPacking.packing_date >= start_d, ProdPacking.packing_date <= end_d)
+        .all()
+    )
 
     cutting_qty = sum(float(e.accepted_qty or 0) for e in today_entries if e.stage == "cutting")
     drilling_qty = sum(float(e.accepted_qty or 0) for e in today_entries if e.stage == "drilling")
@@ -2366,7 +2399,10 @@ def production_dashboard(target_date: Optional[date] = None, user: User = Depend
         stage_totals[s.stage] = stage_totals.get(s.stage, 0.0) + float(s.pending_qty or 0)
 
     return {
-        "date": str(d),
+        "mode": m_norm,
+        "date": str(start_d),
+        "start_date": str(start_d),
+        "end_date": str(end_d),
         "cards": {
             "todays_total_production": todays_total,
             "cutting_production": cutting_qty,

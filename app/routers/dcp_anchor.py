@@ -812,10 +812,41 @@ def create_dispatch(payload: DCPDispatchPayload, user: User = Depends(get_curren
 # ---------------------------------------------------------------------------
 
 @router.get("/dashboard")
-def get_dashboard(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_dashboard(
+    mode: Optional[str] = Query(default=None),
+    target_date: Optional[date] = Query(default=None),
+    month: Optional[int] = Query(default=None, ge=1, le=12),
+    year: Optional[int] = Query(default=None, ge=2000, le=2100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    from calendar import monthrange
+
     _ensure_shifts(db)
+    start_d: Optional[date] = None
+    end_d: Optional[date] = None
+    today = date.today()
+    if mode or target_date or month or year:
+        m_norm = (mode or "day").strip().lower()
+        if m_norm == "year":
+            y = year or (target_date.year if target_date else today.year)
+            start_d, end_d = date(y, 1, 1), date(y, 12, 31)
+        elif m_norm == "month":
+            y = year or (target_date.year if target_date else today.year)
+            m = month or (target_date.month if target_date else today.month)
+            start_d, end_d = date(y, m, 1), date(y, m, monthrange(y, m)[1])
+        else:
+            d = target_date or today
+            start_d, end_d = d, d
+
     rms = db.query(DCPRawMaterial).all()
-    entries = db.query(DCPStageEntry).all()
+    entries_q = db.query(DCPStageEntry)
+    if start_d and end_d:
+        entries_q = entries_q.filter(
+            DCPStageEntry.production_date >= start_d,
+            DCPStageEntry.production_date <= end_d,
+        )
+    entries = entries_q.all()
     stocks = db.query(DCPStageStock).all()
     machines = db.query(DCPMachine).all()
 
