@@ -3,7 +3,7 @@ from typing import Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
-from app.database import get_db
+from app.database import Base, get_db
 from app.models.models import User, Application, ApplicationAccess, UserSession, POApprovalLevelApprover, POApproverPermission, StorePurchaseOrderApproval, HREmployeeCategory
 from app.utils.auth import get_current_user, require_super_admin, user_hr_category_access, user_hr_department_access
 
@@ -241,14 +241,25 @@ def delete_user_access_account(user_id: int, actor: User = Depends(require_super
     if user.is_super_admin and db.query(User).filter(User.is_super_admin.is_(True)).count() <= 1:
         raise HTTPException(status_code=400, detail="At least one Super Admin account must remain.")
 
-    # User-linked rows are removed deliberately before the account, so this
-    # works on both SQLite and databases that enforce foreign-key constraints.
-    db.query(UserSession).filter(UserSession.user_id == user.id).delete(synchronize_session=False)
-    db.query(ApplicationAccess).filter(ApplicationAccess.user_id == user.id).delete(synchronize_session=False)
-    db.query(POApprovalLevelApprover).filter(POApprovalLevelApprover.user_id == user.id).delete(synchronize_session=False)
-    db.query(POApproverPermission).filter(POApproverPermission.user_id == user.id).delete(synchronize_session=False)
-    db.query(StorePurchaseOrderApproval).filter(StorePurchaseOrderApproval.approver_id == user.id).delete(synchronize_session=False)
-    name = user.name
-    db.delete(user)
-    db.commit()
+    # Clean up every foreign key referencing users.id across all tables:
+    # - Nullable audit/reference columns (e.g. created_by_user_id) are set to NULL
+    #   to preserve historical PO / WO / verification records.
+    # - Non-nullable user-owned rows (sessions, permissions, approvals, etc.) are deleted.
+    try:
+        for tbl in Base.metadata.tables.values():
+            if tbl.name == "users":
+                continue
+            for col in tbl.columns:
+                if any(fk.column.table.name == "users" for fk in col.foreign_keys):
+                    if col.nullable:
+                        db.execute(tbl.update().where(col == user.id).values({col.name: None}))
+                    else:
+                        db.execute(tbl.delete().where(col == user.id))
+
+        name = user.name
+        db.delete(user)
+        db.commit()
+    except Exception as exc:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to delete user: {exc}")
     return {"message": f"User {name} was deleted."}

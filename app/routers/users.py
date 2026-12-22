@@ -631,6 +631,7 @@ def recent_logins(
         has_store = bool(u.is_super_admin or acc.get("store_purchase") not in (None, "none"))
         has_accounts = bool(u.is_super_admin or acc.get("accounts") not in (None, "none"))
         has_hr = bool(u.is_super_admin or acc.get("hr") not in (None, "none"))
+        has_production = bool(u.is_super_admin or acc.get("production") not in (None, "none"))
         hr_dept_access = "both" if u.is_super_admin else user_hr_department_access(u)
         hr_cats = ["all"] if u.is_super_admin else user_hr_category_access(u)
 
@@ -643,6 +644,9 @@ def recent_logins(
                 continue
         elif filter_ws == "Accounts":
             if not has_accounts:
+                continue
+        elif filter_ws == "Production":
+            if not has_production:
                 continue
         elif filter_ws == "HR - Site":
             if not (has_hr and ("all" in hr_cats or "site" in hr_cats or hr_dept_access in ("site", "both"))):
