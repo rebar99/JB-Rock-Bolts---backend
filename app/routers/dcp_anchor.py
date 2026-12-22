@@ -674,6 +674,33 @@ def update_raw_material_issue(issue_id: int, payload: DCPRawMaterialIssuePayload
     return {"id": iss.id}
 
 
+@router.delete("/raw-materials/issue/{issue_id}")
+def delete_raw_material_issue(issue_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    iss = db.get(DCPRawMaterialIssue, issue_id)
+    if not iss:
+        raise HTTPException(status_code=404, detail="Issued raw material record not found.")
+
+    batch = db.get(DCPRawMaterial, iss.raw_material_id)
+    old_values = {
+        "raw_material_id": iss.raw_material_id,
+        "issue_date": str(iss.issue_date),
+        "issued_qty_nos": iss.issued_qty_nos,
+        "issued_weight_kg": iss.issued_weight_kg,
+    }
+    if batch:
+        batch.issued_qty_nos = max(0.0, round(float(batch.issued_qty_nos or 0) - float(iss.issued_qty_nos or 0), 4))
+        batch.issued_weight_kg = max(0.0, round(float(batch.issued_weight_kg or 0) - float(iss.issued_weight_kg or 0), 4))
+        batch.available_qty_nos = round(float(batch.received_qty_nos or 0) - batch.issued_qty_nos, 4)
+        batch.available_weight_kg = round(float(batch.total_weight_kg or 0) - batch.issued_weight_kg, 4)
+        batch.status = "Complete" if batch.available_qty_nos <= 0 else ("Available" if batch.issued_qty_nos <= 0 else "Partially Issued")
+        batch.updated_by = _actor(user)
+
+    db.delete(iss)
+    _audit(db, "DCPRawMaterialIssue", issue_id, "DELETE", user, old_values)
+    db.commit()
+    return {"message": "Issued raw material record deleted and stock restored."}
+
+
 # ---------------------------------------------------------------------------
 # STAGE STOCK & ENTRIES (All 9 manufacturing stages)
 # ---------------------------------------------------------------------------
