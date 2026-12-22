@@ -1127,7 +1127,12 @@ class MPOpeningFGPayload(BaseModel):
 
 
 @router.get("/finished-goods-summary")
-def mp_finished_goods_summary(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def mp_finished_goods_summary(
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Micropile-only item-wise summary: Opening, Newly Packed, Total Packed, Dispatched, and Balance."""
     rows = (
         db.query(MPStageStock)
@@ -1135,13 +1140,49 @@ def mp_finished_goods_summary(user: User = Depends(get_current_user), db: Sessio
         .order_by(MPStageStock.pipe_diameter.asc(), MPStageStock.pipe_length.asc())
         .all()
     )
+
+    paint_entries = db.query(MPPaintingEntry).all() if (from_date or to_date) else []
+    disp_entries = db.query(MPDispatch).all() if (from_date or to_date) else []
+
     result = []
     for r in rows:
-        total_packed = round(float(r.received_qty or 0), 2)
-        newly_packed = round(float(r.accepted_qty or 0), 2)
-        opening = round(max(0.0, total_packed - newly_packed), 2)
-        dispatched = round(float(r.dispatched_qty or 0), 2)
-        balance = round(float(r.pending_qty or 0), 2)
+        if from_date or to_date:
+            key = (r.pipe_diameter, r.pipe_length)
+            all_paint_total = sum(float(p.accepted_qty or 0) for p in paint_entries if (p.pipe_diameter, p.pipe_length) == key)
+            base_opening = max(0.0, float(r.received_qty or 0) - all_paint_total)
+            before_packed = sum(
+                float(p.accepted_qty or 0)
+                for p in paint_entries
+                if (p.pipe_diameter, p.pipe_length) == key and from_date and p.entry_date and p.entry_date < from_date
+            )
+            before_disp = sum(
+                float(d.dispatch_qty or 0)
+                for d in disp_entries
+                if (d.pipe_diameter, d.pipe_length) == key and from_date and d.dispatch_date and d.dispatch_date < from_date
+            )
+            opening = round(max(0.0, base_opening + before_packed - before_disp), 2)
+            newly_packed = round(sum(
+                float(p.accepted_qty or 0)
+                for p in paint_entries
+                if (p.pipe_diameter, p.pipe_length) == key
+                and (not from_date or (p.entry_date and p.entry_date >= from_date))
+                and (not to_date or (p.entry_date and p.entry_date <= to_date))
+            ), 2)
+            dispatched = round(sum(
+                float(d.dispatch_qty or 0)
+                for d in disp_entries
+                if (d.pipe_diameter, d.pipe_length) == key
+                and (not from_date or (d.dispatch_date and d.dispatch_date >= from_date))
+                and (not to_date or (d.dispatch_date and d.dispatch_date <= to_date))
+            ), 2)
+            total_packed = round(opening + newly_packed, 2)
+            balance = round(max(0.0, total_packed - dispatched), 2)
+        else:
+            total_packed = round(float(r.received_qty or 0), 2)
+            newly_packed = round(float(r.accepted_qty or 0), 2)
+            opening = round(max(0.0, total_packed - newly_packed), 2)
+            dispatched = round(float(r.dispatched_qty or 0), 2)
+            balance = round(float(r.pending_qty or 0), 2)
         if total_packed == 0 and dispatched == 0 and balance == 0:
             continue
         result.append({

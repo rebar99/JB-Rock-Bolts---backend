@@ -2311,8 +2311,15 @@ class CouplerOpeningFGPayload(BaseModel):
 
 
 @router.get("/finished-goods-summary")
-def coupler_finished_goods_summary(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def coupler_finished_goods_summary(
+    from_date: Optional[date] = Query(default=None),
+    to_date: Optional[date] = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     """Coupler-only item-wise summary: auto-fetches all active sizes with Opening, Newly Packed, Total Packed, Dispatched, and Balance."""
+    import re
+
     sizes = (
         db.query(ProdProductSize)
         .filter(ProdProductSize.is_active.is_(True))
@@ -2328,20 +2335,64 @@ def coupler_finished_goods_summary(user: User = Depends(get_current_user), db: S
     )
     fg_by_size = {r.product_size_id: r for r in fg_rows}
 
-    opening_rows = (
+    dispatches = db.query(ProdDispatch).all()
+    disp_by_size: dict[int, float] = {}
+    for d in dispatches:
+        if from_date and d.dispatch_date and d.dispatch_date < from_date:
+            continue
+        if to_date and d.dispatch_date and d.dispatch_date > to_date:
+            continue
+        disp_by_size[d.product_size_id] = round(disp_by_size.get(d.product_size_id, 0.0) + float(d.dispatch_qty or 0), 4)
+
+    all_ledger = (
         db.query(ProdStageStockLedger)
-        .filter(ProdStageStockLedger.stage == "finished_goods", ProdStageStockLedger.reference_type == "OpeningStock")
+        .filter(ProdStageStockLedger.stage == "finished_goods")
         .all()
     )
-    opening_by_size: dict[int, float] = {}
-    for led in opening_rows:
-        opening_by_size[led.product_size_id] = round(
-            opening_by_size.get(led.product_size_id, 0.0) + float(led.qty_change or 0), 4
-        )
 
-    disp_by_size: dict[int, float] = {}
-    for d in db.query(ProdDispatch).all():
-        disp_by_size[d.product_size_id] = round(disp_by_size.get(d.product_size_id, 0.0) + float(d.dispatch_qty or 0), 4)
+    if from_date or to_date:
+        pack_dates = {p.id: p.packing_date for p in db.query(ProdPacking).all() if p.packing_date}
+        disp_dates = {d.id: d.dispatch_date for d in dispatches if d.dispatch_date}
+
+        def _led_date(led: ProdStageStockLedger) -> date:
+            if led.remarks:
+                m = re.match(r"^\[(\d{4}-\d{2}-\d{2})\]", led.remarks.strip())
+                if m:
+                    try:
+                        return date.fromisoformat(m.group(1))
+                    except ValueError:
+                        pass
+            if led.reference_type == "Packing" and led.reference_id in pack_dates:
+                return pack_dates[led.reference_id]
+            if led.reference_type == "Dispatch" and led.reference_id in disp_dates:
+                return disp_dates[led.reference_id]
+            return led.created_at.date() if led.created_at else date.today()
+
+        opening_by_size: dict[int, float] = {}
+        newly_by_size: dict[int, float] = {}
+        for led in all_ledger:
+            sid = led.product_size_id
+            qty = float(led.qty_change or 0)
+            ld = _led_date(led)
+            if led.reference_type == "OpeningStock":
+                if to_date and ld > to_date:
+                    continue
+                opening_by_size[sid] = round(opening_by_size.get(sid, 0.0) + qty, 4)
+            elif led.reference_type == "Dispatch" or qty < 0:
+                if from_date and ld < from_date:
+                    opening_by_size[sid] = round(opening_by_size.get(sid, 0.0) + qty, 4)
+            else:
+                if from_date and ld < from_date:
+                    opening_by_size[sid] = round(opening_by_size.get(sid, 0.0) + qty, 4)
+                elif not to_date or ld <= to_date:
+                    newly_by_size[sid] = round(newly_by_size.get(sid, 0.0) + qty, 4)
+    else:
+        opening_by_size = {}
+        for led in all_ledger:
+            if led.reference_type == "OpeningStock":
+                opening_by_size[led.product_size_id] = round(
+                    opening_by_size.get(led.product_size_id, 0.0) + float(led.qty_change or 0), 4
+                )
 
     size_ids: list[int] = [s.id for s in sizes]
     for r in fg_rows:
@@ -2355,11 +2406,18 @@ def coupler_finished_goods_summary(user: User = Depends(get_current_user), db: S
     for sid in size_ids:
         sz = all_sizes_map.get(sid)
         r = fg_by_size.get(sid)
-        dispatched = round(max(float(r.processed_qty or 0) if r else 0.0, disp_by_size.get(sid, 0.0)), 2)
-        balance = round(float(r.pending_qty or 0), 2) if r else 0.0
-        total_packed = round(max(float(r.received_qty or 0) if r else 0.0, dispatched + balance), 2)
-        opening = round(max(0.0, opening_by_size.get(sid, 0.0)), 2)
-        newly_packed = round(max(0.0, total_packed - opening), 2)
+        if from_date or to_date:
+            opening = round(max(0.0, opening_by_size.get(sid, 0.0)), 2)
+            newly_packed = round(max(0.0, newly_by_size.get(sid, 0.0)), 2)
+            total_packed = round(opening + newly_packed, 2)
+            dispatched = round(disp_by_size.get(sid, 0.0), 2)
+            balance = round(max(0.0, total_packed - dispatched), 2)
+        else:
+            dispatched = round(max(float(r.processed_qty or 0) if r else 0.0, disp_by_size.get(sid, 0.0)), 2)
+            balance = round(float(r.pending_qty or 0), 2) if r else 0.0
+            total_packed = round(max(float(r.received_qty or 0) if r else 0.0, dispatched + balance), 2)
+            opening = round(max(0.0, opening_by_size.get(sid, 0.0)), 2)
+            newly_packed = round(max(0.0, total_packed - opening), 2)
         result.append({
             "product_size_id": sid,
             "coupler_size": (r.coupler_size if r else None) or (sz.coupler_size if sz else f"Size #{sid}"),
