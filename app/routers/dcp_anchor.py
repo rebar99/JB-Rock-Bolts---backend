@@ -951,6 +951,103 @@ def create_dispatch(payload: DCPDispatchPayload, user: User = Depends(get_curren
     return {"id": obj.id, "remaining_finished_goods": remaining}
 
 
+class DCPOpeningFGPayload(BaseModel):
+    product_size: str
+    batch_number: str = "OPENING"
+    quantity: float
+    stock_date: Optional[date] = None
+    remarks: Optional[str] = None
+
+
+@router.get("/finished-goods-summary")
+def dcp_finished_goods_summary(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """DCP Anchor-only item-wise summary: Opening, Newly Packed, Total Packed, Dispatched, and Balance."""
+    rows = (
+        db.query(DCPStageStock)
+        .filter(DCPStageStock.stage == "finished_goods")
+        .order_by(DCPStageStock.product_size.asc(), DCPStageStock.batch_number.asc())
+        .all()
+    )
+    result = []
+    for r in rows:
+        total_packed = round(float(r.received_qty or 0), 2)
+        newly_packed = round(float(r.accepted_qty or 0), 2)
+        opening = round(max(0.0, total_packed - newly_packed), 2)
+        dispatched = round(float(r.processed_qty or 0), 2)
+        balance = round(float(r.pending_qty or 0), 2)
+        if total_packed == 0 and dispatched == 0 and balance == 0:
+            continue
+        result.append({
+            "id": r.id,
+            "product_size": r.product_size,
+            "batch_number": r.batch_number,
+            "opening_qty": opening,
+            "newly_packed_qty": newly_packed,
+            "total_packed_qty": total_packed,
+            "dispatched_qty": dispatched,
+            "balance_qty": balance,
+        })
+    return result
+
+
+@router.post("/finished-goods/opening-stock")
+def add_dcp_opening_fg(
+    payload: DCPOpeningFGPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.quantity <= 0:
+        raise HTTPException(status_code=422, detail="Opening stock quantity must be positive.")
+    sz = payload.product_size.strip()
+    if not sz:
+        raise HTTPException(status_code=422, detail="Product size is required.")
+    batch = (payload.batch_number or "").strip() or "OPENING"
+
+    today = date.today()
+    eff_date = payload.stock_date or today
+    is_prev_month = (eff_date.year, eff_date.month) < (today.year, today.month)
+
+    cur = _get_or_create_stock(db, sz, batch, "finished_goods")
+    cur.received_qty = round(float(cur.received_qty or 0) + payload.quantity, 4)
+    if not is_prev_month:
+        cur.accepted_qty = round(float(cur.accepted_qty or 0) + payload.quantity, 4)
+    cur.pending_qty = round(float(cur.pending_qty or 0) + payload.quantity, 4)
+    db.flush()
+    _audit(db, "DCPStageStock", cur.id, "OPENING_FG", user, payload.model_dump())
+    db.commit()
+    return {"product_size": sz, "batch_number": batch, "bucket": "Opening Stock" if is_prev_month else "Newly Packed", "balance_qty": cur.pending_qty}
+
+
+@router.put("/finished-goods/opening-stock")
+def update_dcp_opening_fg(
+    payload: DCPOpeningFGPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.quantity < 0:
+        raise HTTPException(status_code=422, detail="Opening stock quantity cannot be negative.")
+    sz = payload.product_size.strip()
+    if not sz:
+        raise HTTPException(status_code=422, detail="Product size is required.")
+    batch = (payload.batch_number or "").strip() or "OPENING"
+
+    cur = _get_or_create_stock(db, sz, batch, "finished_goods")
+    newly_packed = round(float(cur.accepted_qty or 0), 4)
+    current_opening = round(max(0.0, float(cur.received_qty or 0) - newly_packed), 4)
+    delta = round(float(payload.quantity) - current_opening, 4)
+    if float(cur.pending_qty or 0) + delta < -1e-6:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Cannot reduce opening stock below dispatched quantity (current balance: {cur.pending_qty}).",
+        )
+    cur.received_qty = round(newly_packed + float(payload.quantity), 4)
+    cur.pending_qty = max(0.0, round(float(cur.pending_qty or 0) + delta, 4))
+    db.flush()
+    _audit(db, "DCPStageStock", cur.id, "EDIT_OPENING_FG", user, payload.model_dump())
+    db.commit()
+    return {"product_size": sz, "batch_number": batch, "opening_qty": payload.quantity, "balance_qty": cur.pending_qty}
+
+
 # ---------------------------------------------------------------------------
 # DASHBOARD
 # ---------------------------------------------------------------------------

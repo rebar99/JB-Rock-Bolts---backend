@@ -1118,6 +1118,100 @@ def create_dispatch(payload: MPDispatchPayload, user: User = Depends(get_current
     return {"id": obj.id, "remaining_ready_qty": remaining}
 
 
+class MPOpeningFGPayload(BaseModel):
+    pipe_diameter: str
+    pipe_length: str = "6 mtr"
+    quantity: float
+    stock_date: Optional[date] = None
+    remarks: Optional[str] = None
+
+
+@router.get("/finished-goods-summary")
+def mp_finished_goods_summary(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Micropile-only item-wise summary: Opening, Newly Packed, Total Packed, Dispatched, and Balance."""
+    rows = (
+        db.query(MPStageStock)
+        .filter(MPStageStock.stage == "ready_dispatch")
+        .order_by(MPStageStock.pipe_diameter.asc(), MPStageStock.pipe_length.asc())
+        .all()
+    )
+    result = []
+    for r in rows:
+        total_packed = round(float(r.received_qty or 0), 2)
+        newly_packed = round(float(r.accepted_qty or 0), 2)
+        opening = round(max(0.0, total_packed - newly_packed), 2)
+        dispatched = round(float(r.dispatched_qty or 0), 2)
+        balance = round(float(r.pending_qty or 0), 2)
+        if total_packed == 0 and dispatched == 0 and balance == 0:
+            continue
+        result.append({
+            "id": r.id,
+            "pipe_diameter": r.pipe_diameter,
+            "pipe_length": r.pipe_length,
+            "size_label": f"{r.pipe_diameter} / {r.pipe_length}".strip(" /"),
+            "opening_qty": opening,
+            "newly_packed_qty": newly_packed,
+            "total_packed_qty": total_packed,
+            "dispatched_qty": dispatched,
+            "balance_qty": balance,
+        })
+    return result
+
+
+@router.post("/finished-goods/opening-stock")
+def add_mp_opening_fg(
+    payload: MPOpeningFGPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.quantity <= 0:
+        raise HTTPException(status_code=422, detail="Opening stock quantity must be positive.")
+    dia = payload.pipe_diameter.strip()
+    if not dia:
+        raise HTTPException(status_code=422, detail="Pipe diameter is required.")
+    length = (payload.pipe_length or "").strip() or "6 mtr"
+
+    today = date.today()
+    eff_date = payload.stock_date or today
+    is_prev_month = (eff_date.year, eff_date.month) < (today.year, today.month)
+
+    cur = _get_or_create_stage_stock(db, dia, length, "ready_dispatch")
+    cur.received_qty = round(float(cur.received_qty or 0) + payload.quantity, 4)
+    if not is_prev_month:
+        cur.accepted_qty = round(float(cur.accepted_qty or 0) + payload.quantity, 4)
+    cur.pending_qty = round(float(cur.pending_qty or 0) + payload.quantity, 4)
+    db.commit()
+    return {"pipe_diameter": dia, "pipe_length": length, "bucket": "Opening Stock" if is_prev_month else "Newly Packed", "balance_qty": cur.pending_qty}
+
+
+@router.put("/finished-goods/opening-stock")
+def update_mp_opening_fg(
+    payload: MPOpeningFGPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.quantity < 0:
+        raise HTTPException(status_code=422, detail="Opening stock quantity cannot be negative.")
+    dia = payload.pipe_diameter.strip()
+    if not dia:
+        raise HTTPException(status_code=422, detail="Pipe diameter is required.")
+    length = (payload.pipe_length or "").strip() or "6 mtr"
+
+    cur = _get_or_create_stage_stock(db, dia, length, "ready_dispatch")
+    newly_packed = round(float(cur.accepted_qty or 0), 4)
+    current_opening = round(max(0.0, float(cur.received_qty or 0) - newly_packed), 4)
+    delta = round(float(payload.quantity) - current_opening, 4)
+    if float(cur.pending_qty or 0) + delta < -1e-6:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Cannot reduce opening stock below dispatched quantity (current balance: {cur.pending_qty}).",
+        )
+    cur.received_qty = round(newly_packed + float(payload.quantity), 4)
+    cur.pending_qty = max(0.0, round(float(cur.pending_qty or 0) + delta, 4))
+    db.commit()
+    return {"pipe_diameter": dia, "pipe_length": length, "opening_qty": payload.quantity, "balance_qty": cur.pending_qty}
+
+
 # ---------------------------------------------------------------------------
 # DASHBOARD
 # ---------------------------------------------------------------------------

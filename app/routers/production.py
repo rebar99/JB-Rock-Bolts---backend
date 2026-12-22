@@ -2303,6 +2303,172 @@ def create_coupler_dispatch(payload: CouplerDispatchPayload, user: User = Depend
     return {"id": disp.id, "remaining_finished_goods": remaining}
 
 
+class CouplerOpeningFGPayload(BaseModel):
+    product_size_id: int
+    quantity: float
+    stock_date: Optional[date] = None
+    remarks: Optional[str] = None
+
+
+@router.get("/finished-goods-summary")
+def coupler_finished_goods_summary(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Coupler-only item-wise summary: auto-fetches all active sizes with Opening, Newly Packed, Total Packed, Dispatched, and Balance."""
+    sizes = (
+        db.query(ProdProductSize)
+        .filter(ProdProductSize.is_active.is_(True))
+        .order_by(ProdProductSize.coupler_size.asc(), ProdProductSize.id.asc())
+        .all()
+    )
+    all_sizes_map = {s.id: s for s in db.query(ProdProductSize).all()}
+
+    fg_rows = (
+        db.query(ProdStageStock)
+        .filter(ProdStageStock.stage == "finished_goods")
+        .all()
+    )
+    fg_by_size = {r.product_size_id: r for r in fg_rows}
+
+    opening_rows = (
+        db.query(ProdStageStockLedger)
+        .filter(ProdStageStockLedger.stage == "finished_goods", ProdStageStockLedger.reference_type == "OpeningStock")
+        .all()
+    )
+    opening_by_size: dict[int, float] = {}
+    for led in opening_rows:
+        opening_by_size[led.product_size_id] = round(
+            opening_by_size.get(led.product_size_id, 0.0) + float(led.qty_change or 0), 4
+        )
+
+    disp_by_size: dict[int, float] = {}
+    for d in db.query(ProdDispatch).all():
+        disp_by_size[d.product_size_id] = round(disp_by_size.get(d.product_size_id, 0.0) + float(d.dispatch_qty or 0), 4)
+
+    size_ids: list[int] = [s.id for s in sizes]
+    for r in fg_rows:
+        if r.product_size_id not in size_ids:
+            size_ids.append(r.product_size_id)
+    for sid in disp_by_size:
+        if sid not in size_ids:
+            size_ids.append(sid)
+
+    result = []
+    for sid in size_ids:
+        sz = all_sizes_map.get(sid)
+        r = fg_by_size.get(sid)
+        dispatched = round(max(float(r.processed_qty or 0) if r else 0.0, disp_by_size.get(sid, 0.0)), 2)
+        balance = round(float(r.pending_qty or 0), 2) if r else 0.0
+        total_packed = round(max(float(r.received_qty or 0) if r else 0.0, dispatched + balance), 2)
+        opening = round(max(0.0, opening_by_size.get(sid, 0.0)), 2)
+        newly_packed = round(max(0.0, total_packed - opening), 2)
+        result.append({
+            "product_size_id": sid,
+            "coupler_size": (r.coupler_size if r else None) or (sz.coupler_size if sz else f"Size #{sid}"),
+            "product_category": sz.product_category if sz else "Standard Coupler",
+            "opening_qty": opening,
+            "newly_packed_qty": newly_packed,
+            "total_packed_qty": total_packed,
+            "dispatched_qty": dispatched,
+            "balance_qty": balance,
+        })
+    return result
+
+
+@router.post("/finished-goods/opening-stock")
+def add_coupler_opening_fg(
+    payload: CouplerOpeningFGPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.quantity <= 0:
+        raise HTTPException(status_code=422, detail="Opening stock quantity must be positive.")
+    sz = db.get(ProdProductSize, payload.product_size_id)
+    if not sz:
+        raise HTTPException(status_code=404, detail="Product size not found.")
+
+    today = date.today()
+    eff_date = payload.stock_date or today
+    is_prev_month = (eff_date.year, eff_date.month) < (today.year, today.month)
+    ref_type = "OpeningStock" if is_prev_month else "ManualPacked"
+    bucket_label = "Opening Stock" if is_prev_month else "Newly Packed"
+    base_remark = (payload.remarks or "").strip() or bucket_label
+
+    fg_row = _adjust_stage_stock(
+        db,
+        sz.id,
+        sz.coupler_size,
+        "finished_goods",
+        user,
+        "IN",
+        received_delta=payload.quantity,
+        pending_delta=payload.quantity,
+        reference_type=ref_type,
+        remarks=f"[{eff_date.isoformat()}] {base_remark}",
+    )
+    _log_audit(db, "ProdStageStock", fg_row.id, "OPENING_FG", user, new_values=payload.model_dump())
+    db.commit()
+    return {"product_size_id": sz.id, "coupler_size": sz.coupler_size, "bucket": bucket_label, "balance_qty": fg_row.pending_qty}
+
+
+@router.put("/finished-goods/opening-stock")
+def update_coupler_opening_fg(
+    payload: CouplerOpeningFGPayload,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if payload.quantity < 0:
+        raise HTTPException(status_code=422, detail="Opening stock quantity cannot be negative.")
+    sz = db.get(ProdProductSize, payload.product_size_id)
+    if not sz:
+        raise HTTPException(status_code=404, detail="Product size not found.")
+
+    opening_rows = (
+        db.query(ProdStageStockLedger)
+        .filter(
+            ProdStageStockLedger.product_size_id == sz.id,
+            ProdStageStockLedger.stage == "finished_goods",
+            ProdStageStockLedger.reference_type == "OpeningStock",
+        )
+        .all()
+    )
+    current_opening = 0.0
+    for led in opening_rows:
+        current_opening += float(led.qty_change or 0)
+    current_opening = round(max(0.0, current_opening), 4)
+    delta = round(float(payload.quantity) - current_opening, 4)
+
+    fg_row = _get_or_create_stage_stock(db, sz.id, sz.coupler_size, "finished_goods")
+    if float(fg_row.pending_qty or 0) + delta < -1e-6:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Cannot reduce opening stock below dispatched quantity (current balance: {fg_row.pending_qty} Nos).",
+        )
+
+    if abs(delta) > 1e-6:
+        fg_row = _adjust_stage_stock(
+            db,
+            sz.id,
+            sz.coupler_size,
+            "finished_goods",
+            user,
+            "IN" if delta > 0 else "OUT",
+            received_delta=delta,
+            pending_delta=delta,
+            reference_type="OpeningStock",
+            remarks=(payload.remarks or "").strip() or f"Opening stock edited ({current_opening:g} -> {payload.quantity:g})",
+        )
+        _log_audit(
+            db,
+            "ProdStageStock",
+            fg_row.id,
+            "EDIT_OPENING_FG",
+            user,
+            old_values={"opening_qty": current_opening},
+            new_values=payload.model_dump(),
+        )
+        db.commit()
+    return {"product_size_id": sz.id, "coupler_size": sz.coupler_size, "opening_qty": payload.quantity, "balance_qty": fg_row.pending_qty}
+
+
 # ---------------------------------------------------------------------------
 # AUDIT LOGS & LIVE DASHBOARD
 # ---------------------------------------------------------------------------
