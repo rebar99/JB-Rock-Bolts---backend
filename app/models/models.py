@@ -1943,6 +1943,7 @@ class HREmployeeLeaveAccount(Base):
     encashed = Column(Float, nullable=False, default=0.0)
     closing_balance = Column(Float, nullable=False, default=0.0)
     eligible_days = Column(Float, nullable=False, default=0.0)
+    eligible_days_adjustment = Column(Float, nullable=False, default=0.0)
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 

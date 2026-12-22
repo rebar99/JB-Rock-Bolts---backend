@@ -877,6 +877,14 @@ async def lifespan(app: FastAPI):
                         conn.execute(text(f"ALTER TABLE hr_attendance ADD COLUMN {col} {dtype}"))
                     except Exception as _e:
                         logger.warning(f"Could not add {col} to hr_attendance: {_e}")
+            # Safely migrate hr_employee_leave_accounts.eligible_days_adjustment
+            try:
+                conn.execute(text("SELECT eligible_days_adjustment FROM hr_employee_leave_accounts LIMIT 1"))
+            except Exception:
+                try:
+                    conn.execute(text("ALTER TABLE hr_employee_leave_accounts ADD COLUMN eligible_days_adjustment FLOAT NOT NULL DEFAULT 0.0"))
+                except Exception as _e:
+                    logger.warning(f"Could not add eligible_days_adjustment to hr_employee_leave_accounts: {_e}")
             # ── po_prepared_by_config (legacy singleton) ─────────────────────────
             try:
                 conn.execute(text("SELECT id FROM po_prepared_by_config LIMIT 1"))

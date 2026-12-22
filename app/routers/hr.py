@@ -4165,6 +4165,18 @@ class LeaveManualEditPayload(BaseModel):
     pl_opening_balance: Optional[float] = None
     pl_adjustment_days: float = 0.0
     ccl_adjustment_days: float = 0.0
+    pl_working_days_adjustment: float = 0.0
+    ccl_working_days_adjustment: float = 0.0
+    reason: Optional[str] = None
+
+
+class LeaveEncashmentPayload(BaseModel):
+    employee_id: int
+    calendar_year: int
+    days: float
+    divisor: int = 30  # 30 (calendar standard) or 26 (working days) or 31
+    daily_rate: Optional[float] = None  # optional manual override
+    encash_date: Optional[date] = None
     reason: Optional[str] = None
 
 
@@ -4220,15 +4232,28 @@ def _build_leave_balance_rows(
         accounts = hr_leave.sync_employee_leave_year(db, emp.id, year)
         pl = accounts["PL"]
         ccl = accounts["CCL"]
+
+        pl_elig = float(pl.eligible_days or 0.0)
+        pl_elig_adj = float(getattr(pl, "eligible_days_adjustment", 0.0) or 0.0)
+        pl_earned_yr = float(pl.total_earned or 0.0)
+        pl_progress = hr_leave.get_cycle_progress(
+            pl_elig, hr_leave.PL_DAYS_PER_CREDIT, hr_leave.PL_MAX_ANNUAL_EARNING, pl_earned_yr
+        ) if year >= hr_leave.LEAVE_START_YEAR else 0.0
+        pl_next_due = hr_leave.get_next_credit_remaining(
+            pl_elig, hr_leave.PL_DAYS_PER_CREDIT, hr_leave.PL_MAX_ANNUAL_EARNING, pl_earned_yr
+        ) if year >= hr_leave.LEAVE_START_YEAR else 0.0
+        pl_wd_display = f"{hr_leave.format_days(pl_progress)}/{int(hr_leave.PL_DAYS_PER_CREDIT)}"
+
         elig = float(ccl.eligible_days or 0.0)
+        ccl_elig_adj = float(getattr(ccl, "eligible_days_adjustment", 0.0) or 0.0)
         ccl_earned = float(ccl.total_earned or 0.0)
-        if year < hr_leave.LEAVE_START_YEAR:
-            next_due = 0.0
-        elif ccl_earned >= hr_leave.CCL_MAX_ANNUAL_EARNING:
-            next_due = 0.0
-        else:
-            rem = hr_leave.CCL_DAYS_PER_CREDIT - (elig % hr_leave.CCL_DAYS_PER_CREDIT)
-            next_due = hr_leave.round_leave(rem if rem > 0 else hr_leave.CCL_DAYS_PER_CREDIT)
+        ccl_progress = hr_leave.get_cycle_progress(
+            elig, hr_leave.CCL_DAYS_PER_CREDIT, hr_leave.CCL_MAX_ANNUAL_EARNING, ccl_earned
+        ) if year >= hr_leave.LEAVE_START_YEAR else 0.0
+        next_due = hr_leave.get_next_credit_remaining(
+            elig, hr_leave.CCL_DAYS_PER_CREDIT, hr_leave.CCL_MAX_ANNUAL_EARNING, ccl_earned
+        ) if year >= hr_leave.LEAVE_START_YEAR else 0.0
+        ccl_wd_display = f"{hr_leave.format_days(ccl_progress)}/{int(hr_leave.CCL_DAYS_PER_CREDIT)}"
 
         if norm_mode == "month" and eff_month is not None:
             txs = (
@@ -4300,12 +4325,14 @@ def _build_leave_balance_rows(
                 "employee_code": emp.employee_code,
                 "group_name": emp.group_name or "",
                 "location": emp.location or "",
+                "present_salary": round(float(emp.present_salary or 0.0), 2),
                 "year": year,
                 "month": eff_month,
                 "pl_opening_balance": pl_opening_m,
                 "yearly_pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
                 "pl_earned": pl_earned_m,
                 "pl_used": net_pl_used_m,
+                "pl_encashed": pl_enc_m,
                 "pl_adjustments": pl_adj_m,
                 "pl_remaining": pl_rem_m,
                 "yearly_pl_remaining": hr_leave.round_leave(pl.closing_balance),
@@ -4314,7 +4341,17 @@ def _build_leave_balance_rows(
                 "ccl_adjustments": ccl_adj_m,
                 "ccl_expired": ccl_exp_m,
                 "ccl_remaining": ccl_rem_m,
+                "pl_eligible_days": hr_leave.round_leave(pl_elig),
+                "pl_eligible_days_adjustment": hr_leave.round_leave(pl_elig_adj),
+                "pl_working_days_progress": pl_progress,
+                "pl_working_days_target": int(hr_leave.PL_DAYS_PER_CREDIT),
+                "pl_working_days_display": pl_wd_display,
+                "pl_next_credit_days": pl_next_due,
                 "ccl_eligible_days": hr_leave.round_leave(elig),
+                "ccl_eligible_days_adjustment": hr_leave.round_leave(ccl_elig_adj),
+                "ccl_working_days_progress": ccl_progress,
+                "ccl_working_days_target": int(hr_leave.CCL_DAYS_PER_CREDIT),
+                "ccl_working_days_display": ccl_wd_display,
                 "ccl_next_credit_days": next_due,
             })
         else:
@@ -4325,11 +4362,13 @@ def _build_leave_balance_rows(
                 "employee_code": emp.employee_code,
                 "group_name": emp.group_name or "",
                 "location": emp.location or "",
+                "present_salary": round(float(emp.present_salary or 0.0), 2),
                 "year": year,
                 "pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
                 "yearly_pl_opening_balance": hr_leave.round_leave(pl.opening_balance),
                 "pl_earned": hr_leave.round_leave(pl.total_earned),
                 "pl_used": hr_leave.round_leave(pl.total_used),
+                "pl_encashed": hr_leave.round_leave(pl.encashed),
                 "pl_adjustments": hr_leave.round_leave(pl.adjustments),
                 "pl_remaining": hr_leave.round_leave(pl.closing_balance),
                 "yearly_pl_remaining": hr_leave.round_leave(pl.closing_balance),
@@ -4338,7 +4377,17 @@ def _build_leave_balance_rows(
                 "ccl_adjustments": hr_leave.round_leave(ccl.adjustments),
                 "ccl_expired": hr_leave.round_leave(ccl.expired),
                 "ccl_remaining": hr_leave.round_leave(ccl.closing_balance),
+                "pl_eligible_days": hr_leave.round_leave(pl_elig),
+                "pl_eligible_days_adjustment": hr_leave.round_leave(pl_elig_adj),
+                "pl_working_days_progress": pl_progress,
+                "pl_working_days_target": int(hr_leave.PL_DAYS_PER_CREDIT),
+                "pl_working_days_display": pl_wd_display,
+                "pl_next_credit_days": pl_next_due,
                 "ccl_eligible_days": hr_leave.round_leave(elig),
+                "ccl_eligible_days_adjustment": hr_leave.round_leave(ccl_elig_adj),
+                "ccl_working_days_progress": ccl_progress,
+                "ccl_working_days_target": int(hr_leave.CCL_DAYS_PER_CREDIT),
+                "ccl_working_days_display": ccl_wd_display,
                 "ccl_next_credit_days": next_due,
             })
     db.commit()
@@ -4414,10 +4463,15 @@ def export_leave_balances(
         "Employee Code",
         "Group Name",
         "Location",
+        "PL Working Days",
+        "PL Earned",
         "Paid Leave Opening Balance",
         f"Paid Leave {period_word}",
         "Paid Leave Used",
+        "Paid Leave Encashed",
         "Paid Leave Remaining",
+        "CL Working Days",
+        "CL Earned",
         f"Casual Leave {period_word}",
         "Casual Leave Used",
         "Casual Leave Remaining",
@@ -4432,10 +4486,15 @@ def export_leave_balances(
             r["employee_code"],
             r["group_name"],
             r["location"],
+            r["pl_working_days_display"],
+            r["pl_earned"],
             r["pl_opening_balance"],
             hr_leave.round_leave(r["pl_earned"] + r["pl_adjustments"]),
             r["pl_used"],
+            r.get("pl_encashed", 0),
             r["pl_remaining"],
+            r["ccl_working_days_display"],
+            r["ccl_earned"],
             hr_leave.round_leave(r["ccl_earned"] + r["ccl_adjustments"]),
             r["ccl_used"],
             r["ccl_remaining"],
@@ -4789,6 +4848,36 @@ def manual_edit_employee_leave(
             )
             changes.append(f"CL Adj: {ccl_adj:+g}d")
 
+        # 3b. Manual Working-Day Counter Adjustments (re-syncs PL/CL credits dynamically)
+        pl_wd_adj_delta = hr_leave.round_leave(payload.pl_working_days_adjustment or 0.0)
+        ccl_wd_adj_delta = hr_leave.round_leave(payload.ccl_working_days_adjustment or 0.0)
+        if pl_wd_adj_delta != 0 or ccl_wd_adj_delta != 0:
+            if pl_wd_adj_delta != 0:
+                old_pl_elig = hr_leave.round_leave(pl_acc.eligible_days or 0.0)
+                pl_acc.eligible_days_adjustment = hr_leave.round_leave(
+                    float(getattr(pl_acc, "eligible_days_adjustment", 0.0) or 0.0) + pl_wd_adj_delta
+                )
+                db.flush()
+            if ccl_wd_adj_delta != 0:
+                old_ccl_elig = hr_leave.round_leave(ccl_acc.eligible_days or 0.0)
+                ccl_acc.eligible_days_adjustment = hr_leave.round_leave(
+                    float(getattr(ccl_acc, "eligible_days_adjustment", 0.0) or 0.0) + ccl_wd_adj_delta
+                )
+                db.flush()
+
+            synced = hr_leave.sync_employee_leave_year(
+                db, payload.employee_id, payload.calendar_year, actor=current_user.name
+            )
+            pl_acc = synced["PL"]
+            ccl_acc = synced["CCL"]
+
+            if pl_wd_adj_delta != 0:
+                new_pl_elig = hr_leave.round_leave(pl_acc.eligible_days or 0.0)
+                changes.append(f"PL Working Days: {old_pl_elig:g} -> {new_pl_elig:g} ({pl_wd_adj_delta:+g}d)")
+            if ccl_wd_adj_delta != 0:
+                new_ccl_elig = hr_leave.round_leave(ccl_acc.eligible_days or 0.0)
+                changes.append(f"CL Working Days: {old_ccl_elig:g} -> {new_ccl_elig:g} ({ccl_wd_adj_delta:+g}d)")
+
         # Re-sync any already-initialized future years so PL carry-forward propagates
         max_existing_year = (
             db.query(func.max(HREmployeeLeaveAccount.calendar_year))
@@ -4823,6 +4912,203 @@ def manual_edit_employee_leave(
         "pl_opening_balance": hr_leave.round_leave(pl_acc.opening_balance),
         "pl_remaining": hr_leave.round_leave(pl_acc.closing_balance),
         "ccl_remaining": hr_leave.round_leave(ccl_acc.closing_balance),
+    }
+
+
+@router.post("/leave/encash")
+def encash_paid_leave(
+    payload: LeaveEncashmentPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    """Encash Paid Leave (PL) days into cash payout and deduct from available PL balance."""
+    _require_hr_admin(current_user, db)
+    if payload.calendar_year < hr_leave.LEAVE_START_YEAR:
+        raise HTTPException(400, "Leave Management starts from 1 January 2026.")
+    days = hr_leave.round_leave(payload.days)
+    if days <= 0:
+        raise HTTPException(400, "Encashment days must be greater than 0.")
+    if payload.divisor not in (26, 30, 31):
+        raise HTTPException(400, "Salary divisor must be 26, 30, or 31.")
+
+    emp = _get_dept_employee(db, payload.employee_id, dept)
+    present_salary = round(float(emp.present_salary or 0.0), 2)
+
+    if payload.daily_rate is not None:
+        per_day_rate = round(float(payload.daily_rate), 2)
+        if per_day_rate < 0:
+            raise HTTPException(400, "Daily rate cannot be negative.")
+        basis_label = f"Custom ₹{per_day_rate:,.2f}/day"
+    else:
+        per_day_rate = round(present_salary / payload.divisor, 2) if payload.divisor else 0.0
+        basis_label = f"Salary ₹{present_salary:,.2f} ÷ {payload.divisor}"
+
+    encashment_amount = round(days * per_day_rate, 2)
+    today = date.today()
+    enc_date = payload.encash_date or (today if today.year == payload.calendar_year else date(payload.calendar_year, 12, 31))
+    if enc_date.year != payload.calendar_year:
+        enc_date = date(payload.calendar_year, enc_date.month, enc_date.day)
+    reason = (payload.reason or "").strip() or "PL Leave Encashment"
+
+    try:
+        accounts = hr_leave.sync_employee_leave_year(
+            db, payload.employee_id, payload.calendar_year, actor=current_user.name
+        )
+        pl_acc = accounts["PL"]
+        available = hr_leave.round_leave(pl_acc.closing_balance)
+        if available < days:
+            raise HTTPException(
+                400,
+                f"Insufficient Paid Leave balance ({available:g} available). Cannot encash {days:g} day(s).",
+            )
+
+        remarks = (
+            f"PL Encashment: {days:g} day(s) ₹{per_day_rate:,.2f}/day = "
+            f"₹{encashment_amount:,.2f} ({basis_label}) | {reason}"
+        )
+        db.add(HRLeaveTransaction(
+            employee_id=payload.employee_id,
+            leave_type="PL",
+            calendar_year=payload.calendar_year,
+            transaction_type="Encashment",
+            transaction_date=enc_date,
+            credit_days=0.0,
+            deduction_days=days,
+            balance_after=0.0,
+            remarks=remarks,
+            created_by=current_user.name,
+        ))
+        db.flush()
+        updated = hr_leave.recompute_account_from_ledger(
+            db, payload.employee_id, "PL", payload.calendar_year
+        )
+
+        # Propagate updated closing balance as carry-forward to any future year
+        max_existing_year = (
+            db.query(func.max(HREmployeeLeaveAccount.calendar_year))
+            .filter(HREmployeeLeaveAccount.employee_id == payload.employee_id)
+            .scalar()
+        )
+        if max_existing_year and max_existing_year > payload.calendar_year:
+            hr_leave.sync_employee_leave_year(
+                db, payload.employee_id, max_existing_year, actor=current_user.name
+            )
+
+        db.add(SystemLog(
+            action="PL Encashment",
+            entity_type="HRLeave",
+            entity_name=emp.name,
+            details=(
+                f"Encashed {days:g} PL day(s) for {emp.name} ({emp.employee_code}) "
+                f"in {payload.calendar_year}: ₹{encashment_amount:,.2f} ({basis_label}) "
+                f"by {current_user.name}. Reason: {reason}"
+            ),
+            changed_fields=(
+                f"PL ({payload.calendar_year}): {available:g} -> {updated.closing_balance:g} "
+                f"(Encashed {days:g}d = ₹{encashment_amount:,.2f})"
+            ),
+            user=current_user.name,
+            workspace=_hr_log_workspace(dept),
+        ))
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "success": True,
+        "employee_id": payload.employee_id,
+        "calendar_year": payload.calendar_year,
+        "encashed_days": days,
+        "present_salary": present_salary,
+        "per_day_rate": per_day_rate,
+        "encashment_amount": encashment_amount,
+        "pl_encashed_total": hr_leave.round_leave(updated.encashed),
+        "pl_remaining": hr_leave.round_leave(updated.closing_balance),
+    }
+
+
+@router.get("/leave/encashment-history")
+def get_encashment_history(
+    year: Optional[int] = Query(default=None),
+    employee_id: Optional[int] = Query(default=None),
+    search: Optional[str] = Query(default=None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    """Return PL Encashment history from permanent HRLeaveTransaction ledger."""
+    import re
+
+    _require_hr_admin(current_user, db)
+    q = (
+        db.query(HRLeaveTransaction, HREmployee)
+        .join(HREmployee, HREmployee.id == HRLeaveTransaction.employee_id)
+        .filter(
+            HRLeaveTransaction.transaction_type == "Encashment",
+            HRLeaveTransaction.leave_type == "PL",
+        )
+    )
+    if dept != "all":
+        q = q.filter(HREmployee.hr_department == dept)
+    if year is not None:
+        q = q.filter(HRLeaveTransaction.calendar_year == year)
+    if employee_id is not None:
+        q = q.filter(HRLeaveTransaction.employee_id == employee_id)
+    if search:
+        term = f"%{search.strip()}%"
+        q = q.filter(HREmployee.name.ilike(term) | HREmployee.employee_code.ilike(term))
+
+    rows = q.order_by(
+        HRLeaveTransaction.transaction_date.desc(),
+        HRLeaveTransaction.id.desc(),
+    ).all()
+
+    rate_re = re.compile(r"(?:@\s*)?₹([\d,]+(?:\.\d+)?)/day")
+    amt_re = re.compile(r"=\s*₹([\d,]+(?:\.\d+)?)")
+
+    history = []
+    total_days = 0.0
+    total_amount = 0.0
+
+    for tx, emp in rows:
+        rem_text = tx.remarks or ""
+        rate_match = rate_re.search(rem_text)
+        amt_match = amt_re.search(rem_text)
+        per_day_rate = float(rate_match.group(1).replace(",", "")) if rate_match else None
+        enc_amount = float(amt_match.group(1).replace(",", "")) if amt_match else None
+
+        days = hr_leave.round_leave(tx.deduction_days)
+        total_days = hr_leave.round_leave(total_days + days)
+        if enc_amount is not None:
+            total_amount = round(total_amount + enc_amount, 2)
+
+        history.append({
+            "id": tx.id,
+            "employee_id": emp.id,
+            "employee_name": emp.name,
+            "employee_code": emp.employee_code,
+            "group_name": emp.group_name or "",
+            "location": emp.location or "",
+            "calendar_year": tx.calendar_year,
+            "date": tx.transaction_date.isoformat(),
+            "days": days,
+            "per_day_rate": per_day_rate,
+            "amount": enc_amount,
+            "balance_after": hr_leave.round_leave(tx.balance_after),
+            "remarks": rem_text,
+            "created_by": tx.created_by or "System",
+            "created_at": tx.created_at.isoformat() if tx.created_at else None,
+        })
+
+    return {
+        "year": year,
+        "employee_id": employee_id,
+        "total_records": len(history),
+        "total_days": total_days,
+        "total_amount": total_amount,
+        "history": history,
     }
 
 

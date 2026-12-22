@@ -1,15 +1,18 @@
 """
 Employee Leave Management Service (Paid Leave 'PL' & Casual Leave 'CCL').
 
-Effective from 1 January 2027:
-- Paid Leave (PL): 1.5 days/month on >= 20 eligible days, max 18/year, carries forward across years.
-- Casual Leave (CCL): 1 day per 52 eligible days, max 7/year, expires 31 Dec (no carry forward).
+Working Days Based Leave Accrual System:
+- Paid Leave (PL): Every 20 eligible working days = 1 PL (10 working days = 0.5 PL),
+  counter resets modulo 20 after each 20-day cycle with remainder carried forward,
+  max 18/year, closing balance carries forward across years.
+- Casual Leave (CCL): Every 52 eligible working days = 1 CL (26 working days = 0.5 CL),
+  counter resets modulo 52 after each 52-day cycle with remainder carried forward,
+  max 7/year, expires 31 Dec (no carry forward).
 - Existing 'CL' (Compensatory Leave), 'H', 'HD', etc. remain untouched.
 """
 
 from __future__ import annotations
 
-from calendar import monthrange
 from datetime import date
 from typing import Optional
 
@@ -26,16 +29,23 @@ from app.models.models import (
 LEAVE_START_DATE = date(2026, 1, 1)
 LEAVE_START_YEAR = 2026
 
-PL_MONTHLY_CREDIT = 1.5
-PL_ELIGIBLE_DAYS_PER_MONTH = 20.0
+PL_DAYS_PER_CREDIT = 20.0
+PL_HALF_DAYS_PER_CREDIT = 10.0
+PL_HALF_CREDIT = 0.5
 PL_MAX_ANNUAL_EARNING = 18.0
 
 CCL_DAYS_PER_CREDIT = 52.0
+CCL_HALF_DAYS_PER_CREDIT = 26.0
+CCL_HALF_CREDIT = 0.5
 CCL_MAX_ANNUAL_EARNING = 7.0
 
-# Statuses that count toward eligible working/paid days for PL (20/month) & CCL (52/credit)
-ELIGIBLE_FULL_STATUSES = {"P", "TR", "WO", "HOL", "CL", "HD", "HP"}
-ELIGIBLE_HALF_STATUSES = {"H"}
+# Eligible working day statuses:
+# Present (P) and Travel/Tour (TR) = 1.0 working day
+# Half Day (H, HD, HP) = 0.5 working day
+# Weekly Off (WO), Holiday (HOL), Absent (A), Unpaid Leave (UL),
+# Paid Leave (PL, L), Casual Leave (CCL), Compensatory Leave (CL) = 0.0
+ELIGIBLE_FULL_STATUSES = {"P", "TR"}
+ELIGIBLE_HALF_STATUSES = {"H", "HD", "HP"}
 
 
 def round_leave(val: float) -> float:
@@ -48,6 +58,40 @@ def eligible_day_weight(status: str) -> float:
     if status in ELIGIBLE_HALF_STATUSES:
         return 0.5
     return 0.0
+
+
+def format_days(val: float) -> str:
+    """Format working days cleanly: 10.0 -> '10', 10.5 -> '10.5'."""
+    r = round_leave(val)
+    if r == int(r):
+        return str(int(r))
+    return f"{r:g}"
+
+
+def get_cycle_progress(
+    total_days: float,
+    cycle_length: float,
+    max_annual_earning: float,
+    earned: float,
+) -> float:
+    """Return current cycle working-day counter (e.g., 10 for 10/20, 0 for 20/20)."""
+    if total_days <= 0 or earned >= max_annual_earning:
+        return 0.0
+    return round_leave(float(total_days) % float(cycle_length))
+
+
+def get_next_credit_remaining(
+    total_days: float,
+    cycle_length: float,
+    max_annual_earning: float,
+    earned: float,
+) -> float:
+    """Return eligible working days left to reach the next full/half credit cycle."""
+    if earned >= max_annual_earning:
+        return 0.0
+    half_step = cycle_length / 2.0
+    rem = half_step - (float(max(0.0, total_days)) % half_step)
+    return round_leave(rem if rem > 0 else half_step)
 
 
 def normalize_leave_type(status: Optional[str]) -> Optional[str]:
@@ -86,6 +130,7 @@ def get_or_create_account(
             encashed=0.0,
             closing_balance=0.0,
             eligible_days=0.0,
+            eligible_days_adjustment=0.0,
         )
         db.add(acc)
         db.flush()
@@ -202,6 +247,102 @@ def _add_tx_if_absent(
     return tx
 
 
+def _sync_working_day_credits(
+    db: Session,
+    *,
+    employee_id: int,
+    leave_type: str,
+    yr: int,
+    total_eligible_days: float,
+    half_days_per_credit: float,
+    half_credit: float,
+    max_annual_earning: float,
+    milestone_dates: dict[int, date],
+    key_prefix: str,
+    legacy_prefixes: tuple[str, ...],
+    actor: str,
+    label: str,
+) -> None:
+    """
+    Synchronize auto-earned Credit transactions for working-day accrual milestones.
+    - Removes legacy auto-accrual rows (e.g. PL_MONTHLY: / CCL_52DAY:) to prevent double counting.
+    - Adds missing half-credit milestones (0.5 per 10 days for PL, 0.5 per 26 days for CL).
+    - Removes obsolete milestones if attendance was corrected downward.
+    - Preserves all manual Carry Forward, Adjustment, Used, Reversal, Encashment transactions.
+    """
+    existing_credits = (
+        db.query(HRLeaveTransaction)
+        .filter(
+            HRLeaveTransaction.employee_id == employee_id,
+            HRLeaveTransaction.leave_type == leave_type,
+            HRLeaveTransaction.calendar_year == yr,
+            HRLeaveTransaction.transaction_type == "Credit",
+        )
+        .all()
+    )
+
+    by_milestone: dict[int, HRLeaveTransaction] = {}
+    for tx in existing_credits:
+        ikey = tx.idempotency_key or ""
+        if any(ikey.startswith(lp) for lp in legacy_prefixes):
+            db.delete(tx)
+            continue
+        if ikey.startswith(key_prefix):
+            suffix = ikey[len(key_prefix):]
+            try:
+                idx = int(suffix)
+                if idx in by_milestone:
+                    db.delete(tx)
+                else:
+                    by_milestone[idx] = tx
+            except ValueError:
+                db.delete(tx)
+
+    max_milestones = int(round(max_annual_earning / half_credit))
+    safe_days = max(0.0, round_leave(total_eligible_days))
+    expected_milestones = min(max_milestones, int(safe_days // half_days_per_credit))
+
+    # Remove obsolete milestones if attendance/adjustment was corrected downward
+    for idx, tx in list(by_milestone.items()):
+        if idx > expected_milestones:
+            db.delete(tx)
+            del by_milestone[idx]
+
+    db.flush()
+
+    # Ensure every expected milestone 1..expected_milestones has a Credit tx
+    for k in range(1, expected_milestones + 1):
+        milestone_day_num = int(round(k * half_days_per_credit))
+        tx_date = milestone_dates.get(k, date(yr, 12, 31))
+        remarks = (
+            f"{label} credit (+{half_credit:g}) on completing "
+            f"{milestone_day_num} eligible working days in {yr}"
+        )
+        existing_tx = by_milestone.get(k)
+        if existing_tx:
+            if round_leave(existing_tx.credit_days) != round_leave(half_credit):
+                existing_tx.credit_days = round_leave(half_credit)
+            if existing_tx.transaction_date != tx_date:
+                existing_tx.transaction_date = tx_date
+            if existing_tx.remarks != remarks:
+                existing_tx.remarks = remarks
+        else:
+            _add_tx_if_absent(
+                db,
+                employee_id=employee_id,
+                leave_type=leave_type,
+                calendar_year=yr,
+                transaction_type="Credit",
+                transaction_date=tx_date,
+                credit_days=half_credit,
+                remarks=remarks,
+                idempotency_key=f"{key_prefix}{k}",
+                created_by=actor,
+            )
+
+    db.flush()
+
+
 def sync_employee_leave_year(
     db: Session,
     employee_id: int,
@@ -211,9 +352,8 @@ def sync_employee_leave_year(
     as_of_date: Optional[date] = None,
 ) -> dict[str, HREmployeeLeaveAccount]:
     """
-    Idempotently sync PL & CCL accruals, PL carry-forward, and 31 Dec CCL expiry
-    from 2027 up through target_year for one employee.
-    Years < 2027 return empty/zero accounts without importing or calculating 2026 balances.
+    Idempotently sync PL & CCL working-days based accruals, PL carry-forward,
+    and 31 Dec CCL expiry from LEAVE_START_YEAR up through target_year for one employee.
     """
     if target_year < LEAVE_START_YEAR:
         return {
@@ -236,7 +376,7 @@ def sync_employee_leave_year(
         if doj and doj > effective_start:
             effective_start = doj
 
-        att_rows = (
+        raw_att_rows = (
             db.query(HRAttendance)
             .filter(
                 HRAttendance.employee_id == employee_id,
@@ -244,9 +384,18 @@ def sync_employee_leave_year(
                 HRAttendance.attendance_date >= effective_start,
                 HRAttendance.attendance_date >= LEAVE_START_DATE,
             )
-            .order_by(HRAttendance.attendance_date.asc())
+            .order_by(HRAttendance.attendance_date.asc(), HRAttendance.id.desc())
             .all()
         )
+
+        # Prevent duplicate counting by deduplicating on attendance_date
+        seen_dates: set[date] = set()
+        att_rows: list[HRAttendance] = []
+        for row in raw_att_rows:
+            if row.attendance_date in seen_dates:
+                continue
+            seen_dates.add(row.attendance_date)
+            att_rows.append(row)
 
         # ── 1. Paid Leave (PL) Carry Forward from yr - 1 ────────────────────
         if yr > LEAVE_START_YEAR and pl_acc is not None:
@@ -276,98 +425,74 @@ def sync_employee_leave_year(
                     created_by=actor,
                 )
 
-        # ── 2. Paid Leave (PL) Monthly Earning (1.5/month on >= 20 days, max 18/yr) ──
-        month_eligible: dict[int, float] = {}
-        total_eligible_yr = 0.0
-        milestone_dates: dict[int, date] = {}
-        running_elig = 0.0
+        # Ensure accounts exist so we can read any admin working-day adjustments
+        pl_acc = get_or_create_account(db, employee_id, "PL", yr)
+        ccl_acc = get_or_create_account(db, employee_id, "CCL", yr)
+        pl_wd_adj = float(pl_acc.eligible_days_adjustment or 0.0)
+        ccl_wd_adj = float(ccl_acc.eligible_days_adjustment or 0.0)
+
+        # ── 2. Calculate Eligible Working Days & Milestone Dates ────────────
+        pl_milestone_dates: dict[int, date] = {}
+        ccl_milestone_dates: dict[int, date] = {}
+        running_att_elig = 0.0
 
         for row in att_rows:
             w = eligible_day_weight(row.status)
             if w <= 0:
                 continue
-            month_eligible[row.month] = round_leave(month_eligible.get(row.month, 0.0) + w)
-            prev_m = int(running_elig // CCL_DAYS_PER_CREDIT)
-            running_elig = round_leave(running_elig + w)
-            new_m = int(running_elig // CCL_DAYS_PER_CREDIT)
-            if new_m > prev_m:
-                for k in range(prev_m + 1, min(new_m, int(CCL_MAX_ANNUAL_EARNING)) + 1):
-                    milestone_dates[k] = row.attendance_date
-        total_eligible_yr = running_elig
+            prev_pl_m = int(max(0.0, running_att_elig + pl_wd_adj) // PL_HALF_DAYS_PER_CREDIT)
+            prev_ccl_m = int(max(0.0, running_att_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
+            running_att_elig = round_leave(running_att_elig + w)
+            new_pl_m = int(max(0.0, running_att_elig + pl_wd_adj) // PL_HALF_DAYS_PER_CREDIT)
+            new_ccl_m = int(max(0.0, running_att_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
 
-        pl_acc = recompute_account_from_ledger(db, employee_id, "PL", yr, eligible_days=total_eligible_yr)
-        current_pl_earned = float(pl_acc.total_earned or 0.0)
+            if new_pl_m > prev_pl_m:
+                for k in range(prev_pl_m + 1, min(new_pl_m, int(round(PL_MAX_ANNUAL_EARNING / PL_HALF_CREDIT))) + 1):
+                    pl_milestone_dates[k] = row.attendance_date
+            if new_ccl_m > prev_ccl_m:
+                for k in range(prev_ccl_m + 1, min(new_ccl_m, int(round(CCL_MAX_ANNUAL_EARNING / CCL_HALF_CREDIT))) + 1):
+                    ccl_milestone_dates[k] = row.attendance_date
 
-        for m in sorted(month_eligible.keys()):
-            if month_eligible[m] < PL_ELIGIBLE_DAYS_PER_MONTH:
-                continue
-            if current_pl_earned >= PL_MAX_ANNUAL_EARNING:
-                break
-            key = f"PL_MONTHLY:{employee_id}:{yr}:{m:02d}"
-            existing_tx = (
-                db.query(HRLeaveTransaction)
-                .filter(HRLeaveTransaction.idempotency_key == key)
-                .first()
-            )
-            if existing_tx:
-                continue
-            credit = min(PL_MONTHLY_CREDIT, round_leave(PL_MAX_ANNUAL_EARNING - current_pl_earned))
-            if credit <= 0:
-                break
-            last_day = date(yr, m, monthrange(yr, m)[1])
-            _add_tx_if_absent(
-                db,
-                employee_id=employee_id,
-                leave_type="PL",
-                calendar_year=yr,
-                transaction_type="Credit",
-                transaction_date=last_day,
-                credit_days=credit,
-                remarks=f"Monthly Paid Leave credit for {last_day.strftime('%b %Y')} ({month_eligible[m]:g} eligible days)",
-                idempotency_key=key,
-                created_by=actor,
-            )
-            current_pl_earned = round_leave(current_pl_earned + credit)
+        pl_total_elig = round_leave(max(0.0, running_att_elig + pl_wd_adj))
+        ccl_total_elig = round_leave(max(0.0, running_att_elig + ccl_wd_adj))
 
-        pl_acc = recompute_account_from_ledger(db, employee_id, "PL", yr, eligible_days=total_eligible_yr)
+        # ── 3. Paid Leave (PL): Every 10 days = 0.5 PL (20 days = 1 PL) ─────
+        _sync_working_day_credits(
+            db,
+            employee_id=employee_id,
+            leave_type="PL",
+            yr=yr,
+            total_eligible_days=pl_total_elig,
+            half_days_per_credit=PL_HALF_DAYS_PER_CREDIT,
+            half_credit=PL_HALF_CREDIT,
+            max_annual_earning=PL_MAX_ANNUAL_EARNING,
+            milestone_dates=pl_milestone_dates,
+            key_prefix=f"PL_WORKDAY:{employee_id}:{yr}:",
+            legacy_prefixes=(f"PL_MONTHLY:{employee_id}:{yr}:",),
+            actor=actor,
+            label="Paid Leave",
+        )
+        pl_acc = recompute_account_from_ledger(db, employee_id, "PL", yr, eligible_days=pl_total_elig)
 
-        # ── 3. Casual Leave (CCL) 52-day Earning (max 7/yr) ─────────────────
-        ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=total_eligible_yr)
-        current_ccl_earned = float(ccl_acc.total_earned or 0.0)
-        milestones = min(int(CCL_MAX_ANNUAL_EARNING), int(total_eligible_yr // CCL_DAYS_PER_CREDIT))
+        # ── 4. Casual Leave (CL/CCL): Every 26 days = 0.5 CL (52 days = 1 CL, max 7/yr) ──
+        _sync_working_day_credits(
+            db,
+            employee_id=employee_id,
+            leave_type="CCL",
+            yr=yr,
+            total_eligible_days=ccl_total_elig,
+            half_days_per_credit=CCL_HALF_DAYS_PER_CREDIT,
+            half_credit=CCL_HALF_CREDIT,
+            max_annual_earning=CCL_MAX_ANNUAL_EARNING,
+            milestone_dates=ccl_milestone_dates,
+            key_prefix=f"CCL_WORKDAY:{employee_id}:{yr}:",
+            legacy_prefixes=(f"CCL_52DAY:{employee_id}:{yr}:",),
+            actor=actor,
+            label="Casual Leave",
+        )
+        ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=ccl_total_elig)
 
-        for k in range(1, milestones + 1):
-            if current_ccl_earned >= CCL_MAX_ANNUAL_EARNING:
-                break
-            key = f"CCL_52DAY:{employee_id}:{yr}:{k}"
-            existing_tx = (
-                db.query(HRLeaveTransaction)
-                .filter(HRLeaveTransaction.idempotency_key == key)
-                .first()
-            )
-            if existing_tx:
-                continue
-            credit = min(1.0, round_leave(CCL_MAX_ANNUAL_EARNING - current_ccl_earned))
-            if credit <= 0:
-                break
-            tx_date = milestone_dates.get(k, date(yr, 12, 31))
-            _add_tx_if_absent(
-                db,
-                employee_id=employee_id,
-                leave_type="CCL",
-                calendar_year=yr,
-                transaction_type="Credit",
-                transaction_date=tx_date,
-                credit_days=credit,
-                remarks=f"Casual Leave credit #{k} on completing {k * int(CCL_DAYS_PER_CREDIT)} eligible days in {yr}",
-                idempotency_key=key,
-                created_by=actor,
-            )
-            current_ccl_earned = round_leave(current_ccl_earned + credit)
-
-        ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=total_eligible_yr)
-
-        # ── 3b. Backfill missing Used transactions for existing PL/CCL/HD attendance ──
+        # ── 4b. Backfill missing Used transactions for existing PL/CCL/HD attendance ──
         backfilled_pl = False
         backfilled_ccl = False
         for row in att_rows:
@@ -419,7 +544,7 @@ def sync_employee_leave_year(
                     else:
                         backfilled_ccl = True
 
-        # ── 3c. Reconcile orphan/duplicate Used transactions against HRAttendance ──
+        # ── 4c. Reconcile orphan/duplicate Used transactions against HRAttendance ──
         actual_by_type_date: dict[tuple[str, date], float] = {}
         for row in att_rows:
             if row.status not in ("PL", "L", "CCL", "HD", "HP"):
@@ -484,11 +609,11 @@ def sync_employee_leave_year(
                         backfilled_ccl = True
 
         if backfilled_pl:
-            pl_acc = recompute_account_from_ledger(db, employee_id, "PL", yr, eligible_days=total_eligible_yr)
+            pl_acc = recompute_account_from_ledger(db, employee_id, "PL", yr, eligible_days=pl_total_elig)
         if backfilled_ccl:
-            ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=total_eligible_yr)
+            ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=ccl_total_elig)
 
-        # ── 4. Year-End Casual Leave (CCL) Expiry on 31 Dec ─────────────────
+        # ── 5. Year-End Casual Leave (CCL) Expiry on 31 Dec ─────────────────
         year_completed = (yr < target_year) or (today > date(yr, 12, 31))
         if year_completed:
             exp_key = f"CCL_EXPIRY:{employee_id}:{yr}"
@@ -497,21 +622,31 @@ def sync_employee_leave_year(
                 .filter(HRLeaveTransaction.idempotency_key == exp_key)
                 .first()
             )
-            if not exp_tx and ccl_acc.closing_balance > 0:
-                unused = round_leave(ccl_acc.closing_balance)
-                _add_tx_if_absent(
-                    db,
-                    employee_id=employee_id,
-                    leave_type="CCL",
-                    calendar_year=yr,
-                    transaction_type="Expiry",
-                    transaction_date=date(yr, 12, 31),
-                    deduction_days=unused,
-                    remarks=f"Year-end Casual Leave expiry on 31 Dec {yr} ({unused:g} unused days expired)",
-                    idempotency_key=exp_key,
-                    created_by=actor,
-                )
-                ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=total_eligible_yr)
+            current_exp = float(exp_tx.deduction_days or 0.0) if exp_tx else 0.0
+            bal_before_exp = round_leave(float(ccl_acc.closing_balance or 0.0) + current_exp)
+            if bal_before_exp > 0:
+                if exp_tx:
+                    if round_leave(exp_tx.deduction_days) != bal_before_exp:
+                        exp_tx.deduction_days = bal_before_exp
+                        exp_tx.remarks = f"Year-end Casual Leave expiry on 31 Dec {yr} ({bal_before_exp:g} unused days expired)"
+                        db.flush()
+                else:
+                    _add_tx_if_absent(
+                        db,
+                        employee_id=employee_id,
+                        leave_type="CCL",
+                        calendar_year=yr,
+                        transaction_type="Expiry",
+                        transaction_date=date(yr, 12, 31),
+                        deduction_days=bal_before_exp,
+                        remarks=f"Year-end Casual Leave expiry on 31 Dec {yr} ({bal_before_exp:g} unused days expired)",
+                        idempotency_key=exp_key,
+                        created_by=actor,
+                    )
+            elif exp_tx:
+                db.delete(exp_tx)
+                db.flush()
+            ccl_acc = recompute_account_from_ledger(db, employee_id, "CCL", yr, eligible_days=ccl_total_elig)
 
     return {"PL": pl_acc, "CCL": ccl_acc}
 
@@ -625,23 +760,39 @@ def get_employee_leave_popup_info(
     target_year: int,
     target_month: int,
 ) -> dict:
-    """Return live PL & CCL balances and eligibility info for the attendance marking popup."""
+    """Return live PL & CCL balances and working-day progress for the attendance marking popup."""
     accounts = sync_employee_leave_year(db, employee_id, target_year)
     pl_acc = accounts["PL"]
     ccl_acc = accounts["CCL"]
 
     # Current month earned PL
-    m_key = f"PL_MONTHLY:{employee_id}:{target_year}:{target_month:02d}"
-    m_tx = db.query(HRLeaveTransaction).filter(HRLeaveTransaction.idempotency_key == m_key).first()
-    current_month_pl = float(m_tx.credit_days or 0.0) if m_tx else 0.0
+    month_pl_txs = (
+        db.query(HRLeaveTransaction)
+        .filter(
+            HRLeaveTransaction.employee_id == employee_id,
+            HRLeaveTransaction.leave_type == "PL",
+            HRLeaveTransaction.calendar_year == target_year,
+            HRLeaveTransaction.transaction_type == "Credit",
+        )
+        .all()
+    )
+    current_month_pl = round_leave(
+        sum(
+            float(tx.credit_days or 0.0)
+            for tx in month_pl_txs
+            if tx.transaction_date and tx.transaction_date.month == target_month
+        )
+    )
 
-    elig_days = float(ccl_acc.eligible_days or 0.0)
+    pl_elig_days = float(pl_acc.eligible_days or 0.0)
+    pl_earned = float(pl_acc.total_earned or 0.0)
+    pl_progress = get_cycle_progress(pl_elig_days, PL_DAYS_PER_CREDIT, PL_MAX_ANNUAL_EARNING, pl_earned)
+    pl_next_rem = get_next_credit_remaining(pl_elig_days, PL_DAYS_PER_CREDIT, PL_MAX_ANNUAL_EARNING, pl_earned)
+
+    ccl_elig_days = float(ccl_acc.eligible_days or 0.0)
     ccl_earned = float(ccl_acc.total_earned or 0.0)
-    if ccl_earned >= CCL_MAX_ANNUAL_EARNING:
-        next_credit_remaining = 0.0
-    else:
-        rem = CCL_DAYS_PER_CREDIT - (elig_days % CCL_DAYS_PER_CREDIT)
-        next_credit_remaining = round_leave(rem if rem > 0 else CCL_DAYS_PER_CREDIT)
+    ccl_progress = get_cycle_progress(ccl_elig_days, CCL_DAYS_PER_CREDIT, CCL_MAX_ANNUAL_EARNING, ccl_earned)
+    ccl_next_rem = get_next_credit_remaining(ccl_elig_days, CCL_DAYS_PER_CREDIT, CCL_MAX_ANNUAL_EARNING, ccl_earned)
 
     return {
         "employee_id": employee_id,
@@ -649,18 +800,27 @@ def get_employee_leave_popup_info(
         "month": target_month,
         "paid_leave": {
             "opening_balance": round_leave(pl_acc.opening_balance),
-            "total_earned": round_leave(pl_acc.total_earned),
+            "total_earned": round_leave(pl_earned),
             "total_used": round_leave(pl_acc.total_used),
             "adjustments": round_leave(pl_acc.adjustments),
             "available_balance": round_leave(max(0.0, float(pl_acc.closing_balance or 0.0))),
-            "current_month_earned": round_leave(current_month_pl),
+            "current_month_earned": current_month_pl,
+            "eligible_days_completed": round_leave(pl_elig_days),
+            "working_days_progress": pl_progress,
+            "working_days_target": int(PL_DAYS_PER_CREDIT),
+            "working_days_display": f"{format_days(pl_progress)}/{int(PL_DAYS_PER_CREDIT)}",
+            "next_credit_remaining_days": pl_next_rem,
+            "annual_cap": PL_MAX_ANNUAL_EARNING,
         },
         "casual_leave": {
-            "total_earned": round_leave(ccl_acc.total_earned),
+            "total_earned": round_leave(ccl_earned),
             "total_used": round_leave(ccl_acc.total_used),
             "remaining_balance": round_leave(max(0.0, float(ccl_acc.closing_balance or 0.0))),
-            "eligible_days_completed": round_leave(elig_days),
-            "next_credit_remaining_days": next_credit_remaining,
+            "eligible_days_completed": round_leave(ccl_elig_days),
+            "working_days_progress": ccl_progress,
+            "working_days_target": int(CCL_DAYS_PER_CREDIT),
+            "working_days_display": f"{format_days(ccl_progress)}/{int(CCL_DAYS_PER_CREDIT)}",
+            "next_credit_remaining_days": ccl_next_rem,
             "annual_cap": CCL_MAX_ANNUAL_EARNING,
         },
     }
