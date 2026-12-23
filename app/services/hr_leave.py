@@ -14,7 +14,7 @@ Working Days Based Leave Accrual System:
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from typing import Optional
 
 from fastapi import HTTPException
@@ -40,13 +40,10 @@ CCL_HALF_DAYS_PER_CREDIT = 26.0
 CCL_HALF_CREDIT = 0.5
 CCL_MAX_ANNUAL_EARNING = 7.0
 
-# Eligible working day statuses:
+# Eligible working day statuses for PL:
 # Present (P) and Travel/Tour (TR) = 1.0 working day
-# Half Day (H, HD, HP) = 0.5 working day
-# Weekly Off (WO), Holiday (HOL), Absent (A), Unpaid Leave (UL),
-# Paid Leave (PL, L), Casual Leave (CCL), Compensatory Leave (CL) = 0.0
+# All other statuses (H, HD, HP, WO, HOL, A, UL, PL, L, CCL, CL) = 0.0
 ELIGIBLE_FULL_STATUSES = {"P", "TR"}
-ELIGIBLE_HALF_STATUSES = {"H", "HD", "HP"}
 
 
 def round_leave(val: float) -> float:
@@ -56,8 +53,6 @@ def round_leave(val: float) -> float:
 def eligible_day_weight(status: str) -> float:
     if status in ELIGIBLE_FULL_STATUSES:
         return 1.0
-    if status in ELIGIBLE_HALF_STATUSES:
-        return 0.5
     return 0.0
 
 
@@ -449,13 +444,30 @@ def sync_employee_leave_year(
                     for k in range(prev_pl_m + 1, min(new_pl_m, int(round(PL_MAX_ANNUAL_EARNING / PL_HALF_CREDIT))) + 1):
                         pl_milestone_dates[k] = row.attendance_date
 
-            # Casual Leave (CCL) counts all attendance days day-wise (1.0 per day regardless of status)
-            prev_ccl_m = int(max(0.0, running_ccl_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
-            running_ccl_elig = round_leave(running_ccl_elig + 1.0)
-            new_ccl_m = int(max(0.0, running_ccl_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
-            if new_ccl_m > prev_ccl_m:
-                for k in range(prev_ccl_m + 1, min(new_ccl_m, int(round(CCL_MAX_ANNUAL_EARNING / CCL_HALF_CREDIT))) + 1):
-                    ccl_milestone_dates[k] = row.attendance_date
+        # Casual Leave (CCL) counts calendar days from first attendance date to last attendance date in yr
+        ccl_att_dates = [
+            r[0]
+            for r in db.query(HRAttendance.attendance_date)
+            .filter(
+                HRAttendance.employee_id == employee_id,
+                HRAttendance.year == yr,
+                HRAttendance.attendance_date >= LEAVE_START_DATE,
+            )
+            .all()
+            if r[0] is not None
+        ]
+        if ccl_att_dates:
+            ccl_start = min(ccl_att_dates)
+            ccl_end = max(ccl_att_dates)
+            cur_d = ccl_start
+            while cur_d <= ccl_end:
+                prev_ccl_m = int(max(0.0, running_ccl_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
+                running_ccl_elig = round_leave(running_ccl_elig + 1.0)
+                new_ccl_m = int(max(0.0, running_ccl_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
+                if new_ccl_m > prev_ccl_m:
+                    for k in range(prev_ccl_m + 1, min(new_ccl_m, int(round(CCL_MAX_ANNUAL_EARNING / CCL_HALF_CREDIT))) + 1):
+                        ccl_milestone_dates[k] = cur_d
+                cur_d += timedelta(days=1)
 
         pl_total_elig = round_leave(max(0.0, running_pl_elig + pl_wd_adj))
         ccl_total_elig = round_leave(max(0.0, running_ccl_elig + ccl_wd_adj))
