@@ -5,7 +5,8 @@ Working Days Based Leave Accrual System:
 - Paid Leave (PL): Every 20 eligible working days = 1 PL (10 working days = 0.5 PL),
   counter resets modulo 20 after each 20-day cycle with remainder carried forward,
   max 18/year, closing balance carries forward across years.
-- Casual Leave (CCL): Every 52 eligible working days = 1 CL (26 working days = 0.5 CL),
+- Casual Leave (CCL): Every 52 attendance days = 1 CL (26 days = 0.5 CL),
+  counting all attendance days day-wise regardless of status,
   counter resets modulo 52 after each 52-day cycle with remainder carried forward,
   max 7/year, expires 31 Dec (no carry forward).
 - Existing 'CL' (Compensatory Leave), 'H', 'HD', etc. remain untouched.
@@ -350,6 +351,7 @@ def sync_employee_leave_year(
     *,
     actor: str = "System",
     as_of_date: Optional[date] = None,
+    skip_backfill_attendance_id: Optional[int] = None,
 ) -> dict[str, HREmployeeLeaveAccount]:
     """
     Idempotently sync PL & CCL working-days based accruals, PL carry-forward,
@@ -434,27 +436,29 @@ def sync_employee_leave_year(
         # ── 2. Calculate Eligible Working Days & Milestone Dates ────────────
         pl_milestone_dates: dict[int, date] = {}
         ccl_milestone_dates: dict[int, date] = {}
-        running_att_elig = 0.0
+        running_pl_elig = 0.0
+        running_ccl_elig = 0.0
 
         for row in att_rows:
-            w = eligible_day_weight(row.status)
-            if w <= 0:
-                continue
-            prev_pl_m = int(max(0.0, running_att_elig + pl_wd_adj) // PL_HALF_DAYS_PER_CREDIT)
-            prev_ccl_m = int(max(0.0, running_att_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
-            running_att_elig = round_leave(running_att_elig + w)
-            new_pl_m = int(max(0.0, running_att_elig + pl_wd_adj) // PL_HALF_DAYS_PER_CREDIT)
-            new_ccl_m = int(max(0.0, running_att_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
+            pl_w = eligible_day_weight(row.status)
+            if pl_w > 0:
+                prev_pl_m = int(max(0.0, running_pl_elig + pl_wd_adj) // PL_HALF_DAYS_PER_CREDIT)
+                running_pl_elig = round_leave(running_pl_elig + pl_w)
+                new_pl_m = int(max(0.0, running_pl_elig + pl_wd_adj) // PL_HALF_DAYS_PER_CREDIT)
+                if new_pl_m > prev_pl_m:
+                    for k in range(prev_pl_m + 1, min(new_pl_m, int(round(PL_MAX_ANNUAL_EARNING / PL_HALF_CREDIT))) + 1):
+                        pl_milestone_dates[k] = row.attendance_date
 
-            if new_pl_m > prev_pl_m:
-                for k in range(prev_pl_m + 1, min(new_pl_m, int(round(PL_MAX_ANNUAL_EARNING / PL_HALF_CREDIT))) + 1):
-                    pl_milestone_dates[k] = row.attendance_date
+            # Casual Leave (CCL) counts all attendance days day-wise (1.0 per day regardless of status)
+            prev_ccl_m = int(max(0.0, running_ccl_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
+            running_ccl_elig = round_leave(running_ccl_elig + 1.0)
+            new_ccl_m = int(max(0.0, running_ccl_elig + ccl_wd_adj) // CCL_HALF_DAYS_PER_CREDIT)
             if new_ccl_m > prev_ccl_m:
                 for k in range(prev_ccl_m + 1, min(new_ccl_m, int(round(CCL_MAX_ANNUAL_EARNING / CCL_HALF_CREDIT))) + 1):
                     ccl_milestone_dates[k] = row.attendance_date
 
-        pl_total_elig = round_leave(max(0.0, running_att_elig + pl_wd_adj))
-        ccl_total_elig = round_leave(max(0.0, running_att_elig + ccl_wd_adj))
+        pl_total_elig = round_leave(max(0.0, running_pl_elig + pl_wd_adj))
+        ccl_total_elig = round_leave(max(0.0, running_ccl_elig + ccl_wd_adj))
 
         # ── 3. Paid Leave (PL): Every 10 days = 0.5 PL (20 days = 1 PL) ─────
         _sync_working_day_credits(
@@ -496,6 +500,8 @@ def sync_employee_leave_year(
         backfilled_pl = False
         backfilled_ccl = False
         for row in att_rows:
+            if skip_backfill_attendance_id is not None and row.id == skip_backfill_attendance_id:
+                continue
             if row.status not in ("PL", "L", "CCL", "HD", "HP"):
                 continue
             ltype = normalize_leave_type(row.status)
@@ -547,6 +553,8 @@ def sync_employee_leave_year(
         # ── 4c. Reconcile orphan/duplicate Used transactions against HRAttendance ──
         actual_by_type_date: dict[tuple[str, date], float] = {}
         for row in att_rows:
+            if skip_backfill_attendance_id is not None and row.id == skip_backfill_attendance_id:
+                continue
             if row.status not in ("PL", "L", "CCL", "HD", "HP"):
                 continue
             ltype = normalize_leave_type(row.status)
@@ -699,7 +707,13 @@ def apply_attendance_leave_deduction(
     if leave_duration not in (0.5, 1.0):
         raise HTTPException(400, "Leave duration must be 1.0 (Full Day) or 0.5 (Half Day).")
 
-    accounts = sync_employee_leave_year(db, att_record.employee_id, att_record.attendance_date.year, actor=actor)
+    accounts = sync_employee_leave_year(
+        db,
+        att_record.employee_id,
+        att_record.attendance_date.year,
+        actor=actor,
+        skip_backfill_attendance_id=att_record.id,
+    )
     acc = accounts[ltype]
     available = round_leave(acc.closing_balance)
 
