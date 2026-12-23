@@ -16,6 +16,7 @@ class AccessUpdate(BaseModel):
     accounts: str = "none"
     hr: str = "none"
     production: str = "none"
+    site_operation: str = "none"
     is_super_admin: bool = False
 
 
@@ -35,9 +36,9 @@ class HRCategoryAccessUpdate(BaseModel):
 def access_map(user: User) -> Dict[str, str]:
     # Super Admin always has admin access to all applications
     if user.is_super_admin:
-        return {"marketing": "admin", "store_purchase": "admin", "accounts": "admin", "hr": "admin", "production": "admin"}
+        return {"marketing": "admin", "store_purchase": "admin", "accounts": "admin", "hr": "admin", "production": "admin", "site_operation": "admin"}
     # Default to "none" — access is only granted when an explicit row exists.
-    result = {"marketing": "none", "store_purchase": "none", "accounts": "none", "hr": "none", "production": "none"}
+    result = {"marketing": "none", "store_purchase": "none", "accounts": "none", "hr": "none", "production": "none", "site_operation": "none"}
     for item in user.application_access:
         result[item.application.code] = item.role
     return result
@@ -76,6 +77,7 @@ def update_access(user_id: int, payload: AccessUpdate, actor: User = Depends(req
     accounts_role = payload.accounts if payload.accounts in VALID_ROLES else None
     hr_role = payload.hr if payload.hr in VALID_ROLES else None
     production_role = payload.production if payload.production in VALID_ROLES else None
+    site_op_role = payload.site_operation if payload.site_operation in VALID_ROLES else None
     user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
@@ -118,6 +120,16 @@ def update_access(user_id: int, payload: AccessUpdate, actor: User = Depends(req
             prod_row.role = production_role
     elif not production_role and "production" in apps:
         db.query(ApplicationAccess).filter_by(user_id=user.id, application_id=apps["production"].id).delete()
+    # Handle site_operation access
+    if site_op_role and "site_operation" in apps:
+        so_row = db.query(ApplicationAccess).filter_by(user_id=user.id, application_id=apps["site_operation"].id).first()
+        if not so_row:
+            so_row = ApplicationAccess(user_id=user.id, application_id=apps["site_operation"].id, role=site_op_role)
+            db.add(so_row)
+        else:
+            so_row.role = site_op_role
+    elif not site_op_role and "site_operation" in apps:
+        db.query(ApplicationAccess).filter_by(user_id=user.id, application_id=apps["site_operation"].id).delete()
     user.is_super_admin = payload.is_super_admin
     db.commit(); db.refresh(user)
     return serialize_user(user)

@@ -9,3 +9,4 @@ from app.models.models import (  # noqa: F401
     Record,
 )
 # HR models registered separately — imported in main.py via `from app.models import models` (noqa)
+from app.models import site_operation_models  # noqa: F401
