@@ -227,3 +227,116 @@ class SiteDPRSize(Base):
     sort_order = Column(Integer, nullable=False, default=100)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
+
+class ChaserSize(Base):
+    __tablename__ = "site_chaser_sizes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    key = Column(String(40), nullable=False, unique=True, index=True)
+    received_label = Column(String(60), nullable=False)
+    dispatch_label = Column(String(60), nullable=False)
+    sort_order = Column(Integer, nullable=False, default=100)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class ChaserCategory(Base):
+    __tablename__ = "site_chaser_categories"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(150), nullable=False, unique=True, index=True)
+    default_makes = Column(Text, nullable=True)  # comma-separated configurable Make options
+    has_transfer = Column(Boolean, nullable=False, default=True)
+    sort_order = Column(Integer, nullable=False, default=100)
+    status = Column(String(30), nullable=False, default="Active")
+    is_deleted = Column(Boolean, nullable=False, default=False, index=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class ChaserDeliverySite(Base):
+    __tablename__ = "site_chaser_delivery_sites"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String(200), nullable=False, unique=True, index=True)
+    status = Column(String(30), nullable=False, default="Active")
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class ChaserReceived(Base):
+    __tablename__ = "site_chaser_received"
+
+    id = Column(Integer, primary_key=True, index=True)
+    category_id = Column(Integer, ForeignKey("site_chaser_categories.id"), nullable=False, index=True)
+    received_date = Column(Date, nullable=False, index=True)
+    received_from = Column(String(200), nullable=False)
+    qty_16mm = Column(Float, nullable=False, default=0.0)   # 2.5/16mm
+    qty_20mm = Column(Float, nullable=False, default=0.0)   # 3.0/20mm
+    qty_25mm = Column(Float, nullable=False, default=0.0)   # 3.5/25mm
+    qty_32mm = Column(Float, nullable=False, default=0.0)   # 4.0/32mm
+    qty_40mm = Column(Float, nullable=False, default=0.0)   # 4.5/36,40mm
+    extra_qtys_json = Column(Text, nullable=True)
+    total_qty = Column(Float, nullable=False, default=0.0)
+    remarks = Column(Text, nullable=True)
+    is_deleted = Column(Boolean, nullable=False, default=False, index=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    category_rel = relationship("ChaserCategory")
+
+
+class ChaserDispatch(Base):
+    __tablename__ = "site_chaser_dispatch"
+
+    id = Column(Integer, primary_key=True, index=True)
+    category_id = Column(Integer, ForeignKey("site_chaser_categories.id"), nullable=False, index=True)
+    dispatch_date = Column(Date, nullable=False, index=True)
+    make = Column(String(150), nullable=False)
+    qty_16mm = Column(Float, nullable=False, default=0.0)   # 2.5mm
+    qty_20mm = Column(Float, nullable=False, default=0.0)   # 3.0mm
+    qty_25mm = Column(Float, nullable=False, default=0.0)   # 3.5mm
+    qty_32mm = Column(Float, nullable=False, default=0.0)   # 4.0mm
+    qty_40mm = Column(Float, nullable=False, default=0.0)   # 4.5mm
+    extra_qtys_json = Column(Text, nullable=True)
+    total_qty = Column(Float, nullable=False, default=0.0)
+    delivery_site = Column(String(200), nullable=False)
+    remarks = Column(Text, nullable=True)
+    is_deleted = Column(Boolean, nullable=False, default=False, index=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    category_rel = relationship("ChaserCategory")
+
+
+class ChaserTransfer(Base):
+    __tablename__ = "site_chaser_transfer"
+
+    id = Column(Integer, primary_key=True, index=True)
+    category_id = Column(Integer, ForeignKey("site_chaser_categories.id"), nullable=False, index=True)
+    transfer_date = Column(Date, nullable=False, index=True)
+    transfer_type = Column(String(20), nullable=False, default="OUT")  # OUT (Send) or IN (Receive)
+    from_location = Column(String(200), nullable=False)
+    to_location = Column(String(200), nullable=False)
+    qty_16mm = Column(Float, nullable=False, default=0.0)
+    qty_20mm = Column(Float, nullable=False, default=0.0)
+    qty_25mm = Column(Float, nullable=False, default=0.0)
+    qty_32mm = Column(Float, nullable=False, default=0.0)
+    qty_40mm = Column(Float, nullable=False, default=0.0)
+    extra_qtys_json = Column(Text, nullable=True)
+    total_qty = Column(Float, nullable=False, default=0.0)
+    remarks = Column(Text, nullable=True)
+    is_deleted = Column(Boolean, nullable=False, default=False, index=True)
+    created_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_by = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    category_rel = relationship("ChaserCategory")

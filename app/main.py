@@ -46,6 +46,7 @@ from app.routers import production_reports
 from app.routers import micropile
 from app.routers import dcp_anchor
 from app.routers import site_operation
+from app.routers import chaser_consumables
 
 logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
@@ -66,6 +67,15 @@ async def lifespan(app: FastAPI):
     from sqlalchemy import inspect, text
     try:
         with engine.begin() as conn:
+            # Safely migrate chaser consumable extra_qtys_json columns
+            for tbl in ("site_chaser_received", "site_chaser_dispatch", "site_chaser_transfer"):
+                try:
+                    conn.execute(text(f"SELECT extra_qtys_json FROM {tbl} LIMIT 1"))
+                except Exception:
+                    try:
+                        conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN extra_qtys_json TEXT NULL"))
+                    except Exception:
+                        pass
             # Safely migrate purchase_orders.client_id
             try:
                 conn.execute(text("SELECT client_id FROM purchase_orders LIMIT 1"))
@@ -751,8 +761,9 @@ async def lifespan(app: FastAPI):
                 except Exception:
                     pass
 
-            # ── PO Approval Level signature columns ─────────────────────────────
+            # ── PO Approval Level signature & company columns ───────────────────
             for col, dtype in [
+                ("company",                  "VARCHAR(30) NOT NULL DEFAULT 'rebar'"),
                 ("checked_by_user_id",       "INT NULL"),
                 ("checked_by_signature_url", "VARCHAR(500) NULL"),
                 ("approved_by_user_id",      "INT NULL"),
@@ -914,18 +925,50 @@ async def lifespan(app: FastAPI):
                     conn.execute(text("""
                         CREATE TABLE IF NOT EXISTS po_prepared_by_signatures (
                             id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
-                            user_id INT NOT NULL UNIQUE,
+                            company VARCHAR(30) NOT NULL DEFAULT 'rebar',
+                            user_id INT NOT NULL,
                             user_name VARCHAR(100) NULL,
                             signature_url VARCHAR(500) NULL,
                             display_order INT NOT NULL DEFAULT 0,
                             added_by VARCHAR(100) NULL,
                             updated_at DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                            INDEX idx_po_pb_user_id (user_id),
+                            UNIQUE KEY uq_po_prepared_by_company_user (company, user_id),
                             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
                         ) CHARACTER SET utf8mb4
                     """))
                     logger.info("[Migration] Created po_prepared_by_signatures table")
                 except Exception as _e:
                     logger.warning(f"[Migration] po_prepared_by_signatures: {_e}")
+            try:
+                conn.execute(text("SELECT company FROM po_prepared_by_signatures LIMIT 1"))
+            except Exception:
+                try:
+                    conn.execute(text("ALTER TABLE po_prepared_by_signatures ADD COLUMN company VARCHAR(30) NOT NULL DEFAULT 'rebar'"))
+                    try:
+                        conn.execute(text("ALTER TABLE po_prepared_by_signatures ADD INDEX idx_po_pb_user_id (user_id)"))
+                    except Exception:
+                        pass
+                    try:
+                        idx_rows = conn.execute(text("""
+                            SELECT DISTINCT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS
+                            WHERE TABLE_SCHEMA = DATABASE()
+                              AND TABLE_NAME = 'po_prepared_by_signatures'
+                              AND COLUMN_NAME = 'user_id'
+                              AND NON_UNIQUE = 0
+                              AND INDEX_NAME != 'PRIMARY'
+                        """)).fetchall()
+                        for (idx_name,) in idx_rows:
+                            conn.execute(text(f"ALTER TABLE po_prepared_by_signatures DROP INDEX `{idx_name}`"))
+                    except Exception as _ie:
+                        logger.warning(f"[Migration] po_prepared_by_signatures drop old unique: {_ie}")
+                    try:
+                        conn.execute(text("ALTER TABLE po_prepared_by_signatures ADD UNIQUE KEY uq_po_prepared_by_company_user (company, user_id)"))
+                    except Exception:
+                        pass
+                    logger.info("[Migration] Added po_prepared_by_signatures.company")
+                except Exception as _e:
+                    logger.warning(f"[Migration] po_prepared_by_signatures.company: {_e}")
 
                 # Safely create data_verification_permissions table
                 try:
@@ -1680,6 +1723,7 @@ app.include_router(production_reports.router)
 app.include_router(micropile.router)
 app.include_router(dcp_anchor.router)
 app.include_router(site_operation.router)
+app.include_router(chaser_consumables.router)
 
 
 @app.get("/", tags=["Health"])

@@ -209,6 +209,7 @@ class POApprovalLevel(Base):
     """Super-admin configured, amount-based Store PO approval rule."""
     __tablename__ = "po_approval_levels"
     id = Column(Integer, primary_key=True)
+    company = Column(String(30), nullable=False, default="rebar", server_default="rebar", index=True)
     name = Column(String(100), nullable=False)
     min_amount = Column(Float, nullable=False, default=0)
     max_amount = Column(Float, nullable=True)  # NULL means no upper limit
@@ -261,8 +262,10 @@ class POPreparedByConfig(Base):
 class POPreparedBySignature(Base):
     """One row per Prepared-By person — supports multiple signatories on the PO."""
     __tablename__ = "po_prepared_by_signatures"
+    __table_args__ = (UniqueConstraint("company", "user_id", name="uq_po_prepared_by_company_user"),)
     id = Column(Integer, primary_key=True, autoincrement=True)
-    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, unique=True)
+    company = Column(String(30), nullable=False, default="rebar", server_default="rebar", index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     user_name = Column(String(100), nullable=True)   # cached for display
     signature_url = Column(String(500), nullable=True)
     display_order = Column(Integer, nullable=False, default=0)

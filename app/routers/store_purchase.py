@@ -727,6 +727,13 @@ def _get_cached_approval_levels(db: Session):
         return []
 
 
+def _normalize_po_company_key(company: str | None) -> str:
+    """Normalize any company string ('JBEC Construction...', 'jbec', etc.) to 'jbec' or 'rebar'."""
+    if company and "jbec" in company.strip().lower():
+        return "jbec"
+    return "rebar"
+
+
 def _clear_approval_caches():
     global _approval_levels_cache, _prepared_by_cache, _conversion_groups_cache
     _approval_levels_cache = None
@@ -2316,6 +2323,8 @@ class ApprovalLevelPayload(BaseModel):
 
     is_enabled: bool = True
 
+    company: str | None = None
+
 
 
 
@@ -2422,7 +2431,7 @@ def _level_response(level: POApprovalLevel):
 
 
 
-    return {"id": level.id, "name": level.name, "min_amount": level.min_amount,
+    return {"id": level.id, "company": level.company or "rebar", "name": level.name, "min_amount": level.min_amount,
 
 
 
@@ -2462,7 +2471,7 @@ def _level_response(level: POApprovalLevel):
 
 
 
-def _active_levels_for_amount(db: Session, amount: float):
+def _active_levels_for_amount(db: Session, amount: float, company: str | None = None):
 
 
 
@@ -2494,10 +2503,14 @@ def _active_levels_for_amount(db: Session, amount: float):
 
 
 
+    comp_key = _normalize_po_company_key(company)
     all_levels = _get_cached_approval_levels(db) if db else []
     rows = [
         lv for lv in all_levels
-        if lv.is_enabled and lv.min_amount <= amount and (lv.max_amount is None or lv.max_amount >= amount)
+        if lv.is_enabled
+        and _normalize_po_company_key(lv.company) == comp_key
+        and lv.min_amount <= amount
+        and (lv.max_amount is None or lv.max_amount >= amount)
     ]
 
 
@@ -2571,6 +2584,10 @@ def _approval_levels_for_level(db: Session, level: POApprovalLevel):
 
 
     query = db.query(POApprovalLevel).filter(
+
+
+
+        POApprovalLevel.company == (level.company or "rebar"),
 
 
 
@@ -3167,7 +3184,7 @@ def _is_final_user_misassigned_to_first_stage(approval: StorePurchaseOrderApprov
         all_levels = _get_cached_approval_levels(db)
         level = next((lv for lv in all_levels if lv.id == approval.level_id), None)
         if level:
-            final_user_ids.update(lv.approved_by_user_id for lv in all_levels if lv.min_amount == level.min_amount and lv.max_amount == level.max_amount and lv.approved_by_user_id)
+            final_user_ids.update(lv.approved_by_user_id for lv in all_levels if _normalize_po_company_key(lv.company) == _normalize_po_company_key(level.company) and lv.min_amount == level.min_amount and lv.max_amount == level.max_amount and lv.approved_by_user_id)
     return approval.approver_id in final_user_ids
 
 
@@ -3431,7 +3448,7 @@ def _notify_po_user(user_id: int | None, title: str, message: str, order: StoreP
 
 
 
-def approval_settings(_: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+def approval_settings(company: str | None = None, _: User = Depends(require_super_admin), db: Session = Depends(get_db)):
 
 
 
@@ -3439,7 +3456,10 @@ def approval_settings(_: User = Depends(require_super_admin), db: Session = Depe
 
 
 
-    return {"levels": [_level_response(level) for level in db.query(POApprovalLevel).order_by(POApprovalLevel.min_amount, POApprovalLevel.id)],
+    comp_key = _normalize_po_company_key(company)
+    levels = db.query(POApprovalLevel).filter(POApprovalLevel.company == comp_key).order_by(POApprovalLevel.min_amount, POApprovalLevel.id).all()
+    return {"company": comp_key,
+            "levels": [_level_response(level) for level in levels],
 
 
 
@@ -3527,7 +3547,15 @@ def create_approval_level(payload: ApprovalLevelPayload, _: User = Depends(requi
 
 
 
-    level = db.query(POApprovalLevel).filter_by(name=payload.name.strip(), min_amount=payload.min_amount,
+    comp_key = _normalize_po_company_key(payload.company)
+
+
+
+
+
+
+
+    level = db.query(POApprovalLevel).filter_by(company=comp_key, name=payload.name.strip(), min_amount=payload.min_amount,
 
 
 
@@ -3551,7 +3579,7 @@ def create_approval_level(payload: ApprovalLevelPayload, _: User = Depends(requi
 
 
 
-        level = POApprovalLevel(name=payload.name.strip(), min_amount=payload.min_amount, max_amount=payload.max_amount, approval_rule=payload.approval_rule, is_enabled=payload.is_enabled)
+        level = POApprovalLevel(company=comp_key, name=payload.name.strip(), min_amount=payload.min_amount, max_amount=payload.max_amount, approval_rule=payload.approval_rule, is_enabled=payload.is_enabled)
 
 
 
@@ -3591,7 +3619,7 @@ def create_approval_level(payload: ApprovalLevelPayload, _: User = Depends(requi
 
 
 
-    db.commit(); db.refresh(level); _clear_approval_caches(); return _level_response(level)
+    db.commit(); db.refresh(level); _clear_approval_caches(); _clear_approval_caches(); return _level_response(level)
 
 
 
@@ -3663,6 +3691,8 @@ def update_approval_level(level_id: int, payload: ApprovalLevelPayload, _: User 
 
 
 
+    if payload.company is not None:
+        level.company = _normalize_po_company_key(payload.company)
     level.name = payload.name.strip(); level.min_amount = payload.min_amount; level.max_amount = payload.max_amount; level.approval_rule = payload.approval_rule; level.is_enabled = payload.is_enabled
 
 
@@ -3687,7 +3717,7 @@ def update_approval_level(level_id: int, payload: ApprovalLevelPayload, _: User 
 
 
 
-    db.commit(); db.refresh(level); _clear_approval_caches(); return _level_response(level)
+    db.commit(); db.refresh(level); _clear_approval_caches(); _clear_approval_caches(); return _level_response(level)
 
 
 
@@ -9042,7 +9072,7 @@ def _create_order_impl(payload: OrderPayload, user: User, db: Session):
 
 
 
-    applicable_levels = _active_levels_for_amount(db, grand_total)
+    applicable_levels = _active_levels_for_amount(db, grand_total, payload.company)
 
 
 
@@ -9848,7 +9878,7 @@ def update_order(order_id: int, payload: OrderPayload, user: User = Depends(stor
 
 
 
-        applicable_levels = _active_levels_for_amount(db, detail.grand_total)
+        applicable_levels = _active_levels_for_amount(db, detail.grand_total, order.company)
 
 
 
@@ -10350,7 +10380,8 @@ def _build_signature_config_inner(order: StorePurchaseOrder, db):
 
 
 
-    pb_entries = _get_cached_prepared_by(db) if db else []
+    comp_key = _normalize_po_company_key(order.company)
+    pb_entries = [e for e in (_get_cached_prepared_by(db) if db else []) if _normalize_po_company_key(e.company) == comp_key]
 
 
 
@@ -10386,6 +10417,10 @@ def _build_signature_config_inner(order: StorePurchaseOrder, db):
 
 
 
+            "company": e.company or "rebar",
+
+
+
             "user_id": e.user_id,
 
 
@@ -10418,7 +10453,7 @@ def _build_signature_config_inner(order: StorePurchaseOrder, db):
 
 
 
-    matching_level_groups = _active_levels_for_amount(db, grand_total)
+    matching_level_groups = _active_levels_for_amount(db, grand_total, order.company)
 
 
 
@@ -11441,6 +11476,10 @@ def _level_sig_response(level: POApprovalLevel):
 
 
 
+        "company": level.company or "rebar",
+
+
+
         "level_name": level.name,
 
 
@@ -11505,6 +11544,10 @@ def _prepared_by_list_response(entries):
 
 
 
+            "company": e.company or "rebar",
+
+
+
             "user_id": e.user_id,
 
 
@@ -11545,7 +11588,7 @@ def _prepared_by_list_response(entries):
 
 
 
-def get_signature_config(user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
+def get_signature_config(company: str | None = None, user: User = Depends(require_super_admin), db: Session = Depends(get_db)):
 
 
 
@@ -11553,11 +11596,15 @@ def get_signature_config(user: User = Depends(require_super_admin), db: Session 
 
 
 
-    prepared_by_list = db.query(POPreparedBySignature).order_by(POPreparedBySignature.display_order, POPreparedBySignature.id).all()
+    comp_key = _normalize_po_company_key(company)
 
 
 
-    levels = db.query(POApprovalLevel).filter(POApprovalLevel.is_enabled == True).order_by(POApprovalLevel.min_amount).all()
+    prepared_by_list = db.query(POPreparedBySignature).filter(POPreparedBySignature.company == comp_key).order_by(POPreparedBySignature.display_order, POPreparedBySignature.id).all()
+
+
+
+    levels = db.query(POApprovalLevel).filter(POApprovalLevel.company == comp_key, POApprovalLevel.is_enabled == True).order_by(POApprovalLevel.min_amount).all()
 
 
 
@@ -11566,6 +11613,10 @@ def get_signature_config(user: User = Depends(require_super_admin), db: Session 
 
 
     return {
+
+
+
+        "company": comp_key,
 
 
 
@@ -11603,6 +11654,8 @@ class PreparedByPayload(BaseModel):
 
     display_order: int = 0
 
+    company: str = "rebar"
+
 
 
 
@@ -11633,7 +11686,11 @@ def add_prepared_by(payload: PreparedByPayload, user: User = Depends(require_sup
 
 
 
-    existing = db.query(POPreparedBySignature).filter(POPreparedBySignature.user_id == payload.user_id).first()
+    comp_key = _normalize_po_company_key(payload.company)
+
+
+
+    existing = db.query(POPreparedBySignature).filter(POPreparedBySignature.user_id == payload.user_id, POPreparedBySignature.company == comp_key).first()
 
 
 
@@ -11657,7 +11714,7 @@ def add_prepared_by(payload: PreparedByPayload, user: User = Depends(require_sup
         return _prepared_by_list_response([existing])[0]
 
     entry = POPreparedBySignature(
-        user_id=target.id, user_name=target.name,
+        company=comp_key, user_id=target.id, user_name=target.name,
         display_order=payload.display_order, added_by=user.name
     )
     db.add(entry); db.commit(); db.refresh(entry); _clear_approval_caches()
@@ -11784,7 +11841,7 @@ def update_level_checked_by(level_id: int, payload: SlabUserPayload, user: User 
 
 
     level.checked_by_user_id = target.id
-    db.commit(); db.refresh(level); _clear_approval_caches()
+    db.commit(); db.refresh(level); _clear_approval_caches(); _clear_approval_caches()
     return _level_sig_response(level)
 
 
@@ -11834,7 +11891,7 @@ def update_level_approved_by(level_id: int, payload: SlabUserPayload, user: User
 
 
     level.approved_by_user_id = target.id
-    db.commit(); db.refresh(level); _clear_approval_caches()
+    db.commit(); db.refresh(level); _clear_approval_caches(); _clear_approval_caches()
     return _level_sig_response(level)
 
 
@@ -11903,7 +11960,7 @@ async def upload_level_signature(level_id: int, sig_type: str, file: UploadFile 
 
 
 
-    db.commit(); db.refresh(level)
+    db.commit(); db.refresh(level); _clear_approval_caches()
 
 
 
