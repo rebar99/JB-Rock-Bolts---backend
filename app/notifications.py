@@ -64,6 +64,8 @@ def _normalize_workspace(ws: str) -> str:
         return "Accounts"
     if ws_low.startswith("production"):
         return "Production"
+    if ws_low in ("site operation", "site_operation", "site-operation"):
+        return "Site Operation"
     if ws_low in ("hr - site", "hr_site", "site department", "hr (site)"):
         return "HR - Site"
     if ws_low in ("hr - head office", "hr_head_office", "head office", "head office department", "hr (head office)"):

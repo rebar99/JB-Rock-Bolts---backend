@@ -298,10 +298,11 @@ async def login(payload: UserLogin, db: Session = Depends(get_db)):
     has_store = access.get("store_purchase") not in (None, "none")
     has_accounts = access.get("accounts") not in (None, "none")
     has_hr = access.get("hr") not in (None, "none")
+    has_site_operation = access.get("site_operation") not in (None, "none")
 
     ws = payload.workspace
     if not ws:
-        single_ws = [name for name, has in [("Store", has_store), ("Marketing", has_marketing), ("Accounts", has_accounts), ("HR", has_hr)] if has]
+        single_ws = [name for name, has in [("Store", has_store), ("Marketing", has_marketing), ("Accounts", has_accounts), ("HR", has_hr), ("Site Operation", has_site_operation)] if has]
         if len(single_ws) == 1:
             ws = single_ws[0]
         else:
@@ -314,8 +315,9 @@ async def login(payload: UserLogin, db: Session = Depends(get_db)):
     if has_store or user.is_super_admin: user_workspaces.append("Store")
     if has_accounts or user.is_super_admin: user_workspaces.append("Accounts")
     if has_hr or user.is_super_admin: user_workspaces.append("HR")
+    if has_site_operation or user.is_super_admin: user_workspaces.append("Site Operation")
 
-    target_workspaces = [ws] if ws in ("Store", "Marketing", "Accounts", "HR") else (user_workspaces or ["Marketing"])
+    target_workspaces = [ws] if ws in ("Store", "Marketing", "Accounts", "HR", "Site Operation") else (user_workspaces or ["Marketing"])
     for target_ws in target_workspaces:
         log_activity(
             db, "User Logged In", "User",
@@ -634,6 +636,7 @@ def recent_logins(
         has_accounts = bool(u.is_super_admin or acc.get("accounts") not in (None, "none"))
         has_hr = bool(u.is_super_admin or acc.get("hr") not in (None, "none"))
         has_production = bool(u.is_super_admin or acc.get("production") not in (None, "none"))
+        has_site_operation = bool(u.is_super_admin or acc.get("site_operation") not in (None, "none"))
         hr_dept_access = "both" if u.is_super_admin else user_hr_department_access(u)
         hr_cats = ["all"] if u.is_super_admin else user_hr_category_access(u)
 
@@ -649,6 +652,9 @@ def recent_logins(
                 continue
         elif filter_ws == "Production":
             if not has_production:
+                continue
+        elif filter_ws == "Site Operation":
+            if not has_site_operation:
                 continue
         elif filter_ws == "HR - Site":
             if not (has_hr and ("all" in hr_cats or "site" in hr_cats or hr_dept_access in ("site", "both"))):
