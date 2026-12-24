@@ -77,7 +77,9 @@ class SiteDPREntry(Base):
     project_id = Column(Integer, ForeignKey("projects.id"), nullable=False, index=True)
     station_id = Column(Integer, ForeignKey("site_stations.id"), nullable=False, index=True)
     dpr_date = Column(Date, nullable=False, index=True)
-    equipment_id = Column(Integer, ForeignKey("site_equipment.id"), nullable=False, index=True)
+    dpr_month = Column(Integer, nullable=True, index=True)
+    dpr_year = Column(Integer, nullable=True, index=True)
+    equipment_id = Column(Integer, ForeignKey("site_equipment.id"), nullable=True, index=True)
     remarks = Column(Text, nullable=True)
     is_deleted = Column(Boolean, nullable=False, default=False, index=True)
     created_by = Column(String(150), nullable=True)
@@ -97,6 +99,7 @@ class SiteDPRLine(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     dpr_id = Column(Integer, ForeignKey("site_dpr_entries.id", ondelete="CASCADE"), nullable=False, index=True)
+    line_date = Column(Date, nullable=True, index=True)
     size = Column(String(20), nullable=False, index=True)  # 16mm, 20mm, 25mm, 32mm, 40mm
     shift = Column(String(20), nullable=False, index=True)  # Day, Night
     a_type_qty = Column(Float, nullable=False, default=0.0)

@@ -1156,6 +1156,23 @@ async def lifespan(app: FastAPI):
                                 existing_site_locs.add(loc_name.lower())
             except Exception as e:
                 logger.warning(f"[Migration] Re-Bar Sites employee transfer skipped: {e}")
+
+            # Monthly DPR support: site_dpr_entries (dpr_month, dpr_year, nullable equipment_id) & site_dpr_lines (line_date)
+            try:
+                insp = inspect(conn)
+                if insp.has_table("site_dpr_entries"):
+                    dpr_cols = {c["name"] for c in insp.get_columns("site_dpr_entries")}
+                    if "dpr_month" not in dpr_cols:
+                        conn.execute(text("ALTER TABLE site_dpr_entries ADD COLUMN dpr_month INT NULL"))
+                    if "dpr_year" not in dpr_cols:
+                        conn.execute(text("ALTER TABLE site_dpr_entries ADD COLUMN dpr_year INT NULL"))
+                    conn.execute(text("ALTER TABLE site_dpr_entries MODIFY COLUMN equipment_id INT NULL"))
+                if insp.has_table("site_dpr_lines"):
+                    line_cols = {c["name"] for c in insp.get_columns("site_dpr_lines")}
+                    if "line_date" not in line_cols:
+                        conn.execute(text("ALTER TABLE site_dpr_lines ADD COLUMN line_date DATE NULL"))
+            except Exception as e:
+                logger.warning(f"[Migration] Monthly DPR schema migration skipped: {e}")
     except Exception:
         logger.exception("Could not ensure store PO freight GST schema; API startup aborted.")
         raise

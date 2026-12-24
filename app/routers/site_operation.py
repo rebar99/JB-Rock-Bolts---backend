@@ -213,6 +213,7 @@ class AssignmentPayload(BaseModel):
 
 
 class DPRLinePayload(BaseModel):
+    line_date: Optional[date] = None
     size: str
     shift: str
     a_type_qty: float = Field(ge=0)
@@ -226,7 +227,9 @@ class DPRPayload(BaseModel):
     project_name: Optional[str] = None
     station_id: Optional[int] = None
     station_name: Optional[str] = None
-    dpr_date: date
+    dpr_month: Optional[int] = Field(default=None, ge=1, le=12)
+    dpr_year: Optional[int] = Field(default=None, ge=2000, le=2100)
+    dpr_date: Optional[date] = None
     equipment_id: Optional[int] = None
     equipment_name: Optional[str] = None
     remarks: Optional[str] = None
@@ -767,12 +770,18 @@ def get_dashboard(
         dpr_base = dpr_base.filter(SiteDPREntry.station_id == station_id)
 
     # Today's Production
-    today_entries = dpr_base.filter(SiteDPREntry.dpr_date == today).all()
+    today_month_entries = dpr_base.filter(
+        (SiteDPREntry.dpr_date == today)
+        | ((SiteDPREntry.dpr_month == today.month) & (SiteDPREntry.dpr_year == today.year))
+    ).all()
     todays_prod = 0.0
     day_shift_prod = 0.0
     night_shift_prod = 0.0
-    for e in today_entries:
+    for e in today_month_entries:
         for ln in e.lines:
+            eff_date = ln.line_date or e.dpr_date
+            if eff_date != today:
+                continue
             todays_prod += ln.total_qty
             if ln.shift == "Day":
                 day_shift_prod += ln.total_qty
@@ -780,7 +789,10 @@ def get_dashboard(
                 night_shift_prod += ln.total_qty
 
     # Selected Month Entries
-    month_entries = dpr_base.filter(SiteDPREntry.dpr_date >= month_start, SiteDPREntry.dpr_date <= month_end).all()
+    month_entries = dpr_base.filter(
+        ((SiteDPREntry.dpr_month == sel_month) & (SiteDPREntry.dpr_year == sel_year))
+        | ((SiteDPREntry.dpr_month.is_(None)) & (SiteDPREntry.dpr_date >= month_start) & (SiteDPREntry.dpr_date <= month_end))
+    ).all()
     current_month_prod = 0.0
     daily_map: Dict[int, Dict[str, float]] = {d: {"day_shift": 0.0, "night_shift": 0.0, "total": 0.0} for d in range(1, days_in_month + 1)}
     size_map: Dict[str, Dict[str, float]] = {sz: {"a_type": 0.0, "b_type": 0.0, "day_shift": 0.0, "night_shift": 0.0, "total": 0.0} for sz in DPR_SIZES}
@@ -791,10 +803,13 @@ def get_dashboard(
     proj_prod_map: Dict[int, Dict[str, float]] = {}
 
     for e in month_entries:
-        d_num = e.dpr_date.day
         if e.project_id not in proj_prod_map:
             proj_prod_map[e.project_id] = {"total": 0.0, "day_shift": 0.0, "night_shift": 0.0}
         for ln in e.lines:
+            eff_date = ln.line_date or e.dpr_date
+            if eff_date.month != sel_month or eff_date.year != sel_year:
+                continue
+            d_num = eff_date.day
             current_month_prod += ln.total_qty
             daily_map[d_num]["total"] += ln.total_qty
             proj_prod_map[e.project_id]["total"] += ln.total_qty
@@ -825,11 +840,17 @@ def get_dashboard(
     ]
 
     # Monthly trend for the selected year
-    year_entries = dpr_base.filter(SiteDPREntry.dpr_date >= year_start, SiteDPREntry.dpr_date <= year_end).all()
+    year_entries = dpr_base.filter(
+        (SiteDPREntry.dpr_year == sel_year)
+        | ((SiteDPREntry.dpr_year.is_(None)) & (SiteDPREntry.dpr_date >= year_start) & (SiteDPREntry.dpr_date <= year_end))
+    ).all()
     m_map = {m: {"a_type": 0.0, "b_type": 0.0, "total": 0.0} for m in range(1, 13)}
     for e in year_entries:
-        m = e.dpr_date.month
         for ln in e.lines:
+            eff_date = ln.line_date or e.dpr_date
+            if eff_date.year != sel_year:
+                continue
+            m = eff_date.month
             m_map[m]["a_type"] += ln.a_type_qty
             m_map[m]["b_type"] += ln.b_type_qty
             m_map[m]["total"] += ln.total_qty
@@ -900,6 +921,7 @@ def _serialize_dpr(entry: SiteDPREntry, client_map: dict, proj_map: dict, st_map
     lines_out = [
         {
             "id": ln.id,
+            "line_date": (ln.line_date or entry.dpr_date).isoformat(),
             "size": ln.size,
             "shift": ln.shift,
             "a_type_qty": ln.a_type_qty,
@@ -909,6 +931,8 @@ def _serialize_dpr(entry: SiteDPREntry, client_map: dict, proj_map: dict, st_map
         for ln in entry.lines
     ]
     total_prod = sum(ln["total_qty"] for ln in lines_out)
+    eff_month = entry.dpr_month or entry.dpr_date.month
+    eff_year = entry.dpr_year or entry.dpr_date.year
     return {
         "id": entry.id,
         "client_id": entry.client_id,
@@ -918,8 +942,10 @@ def _serialize_dpr(entry: SiteDPREntry, client_map: dict, proj_map: dict, st_map
         "station_id": entry.station_id,
         "station_name": st_map.get(entry.station_id, ""),
         "dpr_date": entry.dpr_date.isoformat(),
+        "dpr_month": eff_month,
+        "dpr_year": eff_year,
         "equipment_id": entry.equipment_id,
-        "equipment_name": eq_map.get(entry.equipment_id, ""),
+        "equipment_name": eq_map.get(entry.equipment_id, "") if entry.equipment_id else "",
         "remarks": entry.remarks,
         "lines": lines_out,
         "total_production": round(total_prod, 2),
@@ -995,9 +1021,15 @@ def list_dpr_entries(
         q = q.filter(SiteDPREntry.equipment_id == equipment_id)
     if month and year:
         dim = calendar.monthrange(year, month)[1]
-        q = q.filter(SiteDPREntry.dpr_date >= date(year, month, 1), SiteDPREntry.dpr_date <= date(year, month, dim))
+        q = q.filter(
+            ((SiteDPREntry.dpr_month == month) & (SiteDPREntry.dpr_year == year))
+            | ((SiteDPREntry.dpr_month.is_(None)) & (SiteDPREntry.dpr_date >= date(year, month, 1)) & (SiteDPREntry.dpr_date <= date(year, month, dim)))
+        )
     elif year:
-        q = q.filter(SiteDPREntry.dpr_date >= date(year, 1, 1), SiteDPREntry.dpr_date <= date(year, 12, 31))
+        q = q.filter(
+            (SiteDPREntry.dpr_year == year)
+            | ((SiteDPREntry.dpr_year.is_(None)) & (SiteDPREntry.dpr_date >= date(year, 1, 1)) & (SiteDPREntry.dpr_date <= date(year, 12, 31)))
+        )
 
     entries = q.order_by(SiteDPREntry.dpr_date.desc(), SiteDPREntry.id.desc()).all()
     client_map = {c.id: c.name for c in db.query(Client).all()}
@@ -1114,6 +1146,50 @@ def _resolve_or_create_material(db: Session, material_id: Optional[int], materia
     return mat.id
 
 
+def _prepare_dpr_period_and_lines(db: Session, payload: DPRPayload, current_user: User) -> tuple[int, int, date, list[tuple[date, str, str, float, float, float]]]:
+    """Validate monthly DPR period & production rows, returning (month, year, anchor_date, prepared_lines)."""
+    if not payload.lines:
+        raise HTTPException(status_code=422, detail="At least one production row is required.")
+
+    if payload.dpr_month and payload.dpr_year:
+        sel_month, sel_year = payload.dpr_month, payload.dpr_year
+    elif payload.dpr_date:
+        sel_month, sel_year = payload.dpr_date.month, payload.dpr_date.year
+    else:
+        raise HTTPException(status_code=422, detail="Month and Year are required.")
+
+    prepared = []
+    for ln in payload.lines:
+        if ln.shift not in VALID_SHIFTS:
+            raise HTTPException(status_code=422, detail="Shift must be Day or Night.")
+        sz = (ln.size or "").strip()
+        if not sz:
+            raise HTTPException(status_code=422, detail="Size is required.")
+        eff_date = ln.line_date or payload.dpr_date
+        if not eff_date:
+            raise HTTPException(status_code=422, detail="Date is required for each production row.")
+        if eff_date.month != sel_month or eff_date.year != sel_year:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Row date {eff_date.strftime('%d-%m-%Y')} must belong to {calendar.month_name[sel_month]} {sel_year}.",
+            )
+        a_qty = float(ln.a_type_qty)
+        b_qty = float(ln.b_type_qty)
+        if a_qty < 0 or b_qty < 0 or (a_qty + b_qty) <= 0:
+            raise HTTPException(status_code=422, detail="Each production row must have valid A Type or B Type quantity > 0.")
+
+        if not db.query(SiteDPRSize).filter(func.lower(func.trim(SiteDPRSize.name)) == sz.lower()).first():
+            _get_dpr_sizes(db)
+            max_order = db.query(func.coalesce(func.max(SiteDPRSize.sort_order), 0)).scalar() or 0
+            db.add(SiteDPRSize(name=sz, sort_order=max_order + 1, created_by=current_user.name))
+            db.flush()
+
+        prepared.append((eff_date, sz, ln.shift, a_qty, b_qty, round(a_qty + b_qty, 4)))
+
+    anchor_date = payload.dpr_date or min(item[0] for item in prepared)
+    return sel_month, sel_year, anchor_date, prepared
+
+
 @router.post("/dpr", status_code=status.HTTP_201_CREATED)
 def create_dpr_entry(
     payload: DPRPayload,
@@ -1123,29 +1199,20 @@ def create_dpr_entry(
     client_id = _resolve_or_create_client(db, payload.client_id, payload.client_name)
     project_id = _resolve_or_create_project(db, payload.project_id, payload.project_name, client_id)
     station_id = _resolve_or_create_station(db, payload.station_id, payload.station_name, project_id, current_user)
-    equipment_id = _resolve_or_create_equipment(db, payload.equipment_id, payload.equipment_name, project_id, station_id, current_user)
+    equipment_id = None
+    if payload.equipment_id or (payload.equipment_name and payload.equipment_name.strip()):
+        equipment_id = _resolve_or_create_equipment(db, payload.equipment_id, payload.equipment_name, project_id, station_id, current_user)
 
     _check_project_station_access(current_user, db, project_id, station_id)
-    if not payload.lines:
-        raise HTTPException(status_code=422, detail="At least one production row is required.")
-    for ln in payload.lines:
-        if ln.shift not in VALID_SHIFTS:
-            raise HTTPException(status_code=422, detail="Shift must be Day or Night.")
-        sz = (ln.size or "").strip()
-        if not sz:
-            raise HTTPException(status_code=422, detail="Size is required.")
-        ln.size = sz
-        if not db.query(SiteDPRSize).filter(func.lower(func.trim(SiteDPRSize.name)) == sz.lower()).first():
-            _get_dpr_sizes(db)
-            max_order = db.query(func.coalesce(func.max(SiteDPRSize.sort_order), 0)).scalar() or 0
-            db.add(SiteDPRSize(name=sz, sort_order=max_order + 1, created_by=current_user.name))
-            db.flush()
+    sel_month, sel_year, anchor_date, prepared_lines = _prepare_dpr_period_and_lines(db, payload, current_user)
 
     entry = SiteDPREntry(
         client_id=client_id,
         project_id=project_id,
         station_id=station_id,
-        dpr_date=payload.dpr_date,
+        dpr_date=anchor_date,
+        dpr_month=sel_month,
+        dpr_year=sel_year,
         equipment_id=equipment_id,
         remarks=payload.remarks,
         created_by=current_user.name,
@@ -1154,20 +1221,20 @@ def create_dpr_entry(
     db.add(entry)
     db.flush()
 
-    for ln in payload.lines:
-        tot = round(float(ln.a_type_qty) + float(ln.b_type_qty), 4)
+    for eff_date, sz, sh, a_qty, b_qty, tot in prepared_lines:
         db.add(
             SiteDPRLine(
                 dpr_id=entry.id,
-                size=ln.size,
-                shift=ln.shift,
-                a_type_qty=float(ln.a_type_qty),
-                b_type_qty=float(ln.b_type_qty),
+                line_date=eff_date,
+                size=sz,
+                shift=sh,
+                a_type_qty=a_qty,
+                b_type_qty=b_qty,
                 total_qty=tot,
             )
         )
 
-    _audit(db, "DPR", entry.id, "CREATE", f"Created DPR for {payload.dpr_date} with {len(payload.lines)} rows", current_user)
+    _audit(db, "DPR", entry.id, "CREATE", f"Created Monthly DPR for {calendar.month_name[sel_month]} {sel_year} with {len(prepared_lines)} rows", current_user)
     db.commit()
     return {"id": entry.id, "detail": "DPR saved successfully."}
 
@@ -1185,38 +1252,42 @@ def update_dpr_entry(
     client_id = _resolve_or_create_client(db, payload.client_id, payload.client_name)
     project_id = _resolve_or_create_project(db, payload.project_id, payload.project_name, client_id)
     station_id = _resolve_or_create_station(db, payload.station_id, payload.station_name, project_id, current_user)
-    equipment_id = _resolve_or_create_equipment(db, payload.equipment_id, payload.equipment_name, project_id, station_id, current_user)
+    equipment_id = None
+    if payload.equipment_id or (payload.equipment_name and payload.equipment_name.strip()):
+        equipment_id = _resolve_or_create_equipment(db, payload.equipment_id, payload.equipment_name, project_id, station_id, current_user)
     _check_project_station_access(current_user, db, project_id, station_id)
 
     entry = db.get(SiteDPREntry, dpr_id)
     if not entry or entry.is_deleted:
         raise HTTPException(status_code=404, detail="DPR entry not found.")
-    if not payload.lines:
-        raise HTTPException(status_code=422, detail="At least one production row is required.")
+
+    sel_month, sel_year, anchor_date, prepared_lines = _prepare_dpr_period_and_lines(db, payload, current_user)
 
     entry.client_id = client_id
     entry.project_id = project_id
     entry.station_id = station_id
-    entry.dpr_date = payload.dpr_date
+    entry.dpr_date = anchor_date
+    entry.dpr_month = sel_month
+    entry.dpr_year = sel_year
     entry.equipment_id = equipment_id
     entry.remarks = payload.remarks
     entry.updated_by = current_user.name
 
     db.query(SiteDPRLine).filter(SiteDPRLine.dpr_id == entry.id).delete()
-    for ln in payload.lines:
-        tot = round(float(ln.a_type_qty) + float(ln.b_type_qty), 4)
+    for eff_date, sz, sh, a_qty, b_qty, tot in prepared_lines:
         db.add(
             SiteDPRLine(
                 dpr_id=entry.id,
-                size=ln.size,
-                shift=ln.shift,
-                a_type_qty=float(ln.a_type_qty),
-                b_type_qty=float(ln.b_type_qty),
+                line_date=eff_date,
+                size=sz,
+                shift=sh,
+                a_type_qty=a_qty,
+                b_type_qty=b_qty,
                 total_qty=tot,
             )
         )
 
-    _audit(db, "DPR", entry.id, "UPDATE", f"Updated DPR for {payload.dpr_date}", current_user)
+    _audit(db, "DPR", entry.id, "UPDATE", f"Updated Monthly DPR for {calendar.month_name[sel_month]} {sel_year}", current_user)
     db.commit()
     return {"id": entry.id, "detail": "DPR updated successfully."}
 
@@ -1259,8 +1330,8 @@ def _build_monthly_dpr_data(
 
     q = db.query(SiteDPREntry).filter(
         SiteDPREntry.is_deleted == False,
-        SiteDPREntry.dpr_date >= start_d,
-        SiteDPREntry.dpr_date <= end_d,
+        ((SiteDPREntry.dpr_month == month) & (SiteDPREntry.dpr_year == year))
+        | ((SiteDPREntry.dpr_month.is_(None)) & (SiteDPREntry.dpr_date >= start_d) & (SiteDPREntry.dpr_date <= end_d)),
     )
     q = _apply_scope_filter(q, SiteDPREntry, current_user, db)
     if client_id:
@@ -1301,9 +1372,12 @@ def _build_monthly_dpr_data(
     overall_total = 0.0
 
     for e in entries:
-        d = e.dpr_date.day
-        row = daily_lookup[d]
         for ln in e.lines:
+            eff_date = ln.line_date or e.dpr_date
+            if eff_date.month != month or eff_date.year != year:
+                continue
+            d = eff_date.day
+            row = daily_lookup[d]
             if ln.size not in row["sizes"]:
                 continue
             if ln.shift == "Day":
