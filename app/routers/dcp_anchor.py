@@ -15,6 +15,7 @@ from app.models.models import (
     DCPAuditLog,
     DCPDispatch,
     DCPMachine,
+    DCPMachineDailyActivity,
     DCPMachineMaintenance,
     DCPRawMaterial,
     DCPRawMaterialIssue,
@@ -27,7 +28,30 @@ from app.models.models import (
     User,
 )
 from app.routers.upload_helpers import make_excel_response
+from app.routers.machine_activity_helpers import (
+    SharedCategoryRenamePayload,
+    SharedMachineDailyActivityPayload,
+    compute_machine_activity_aggregates,
+    get_setting_categories,
+    list_shared_machine_activities,
+    save_setting_categories,
+    serialize_shared_activity,
+    sync_shared_machine_latest_status,
+    validate_shared_activity_payload,
+)
 from app.utils.auth import get_current_user
+
+DEFAULT_DCP_CATEGORIES = [
+    {"value": "cutting", "label": "Cutting Machine"},
+    {"value": "chemical_washing", "label": "Chemical Washing Tank / Machine"},
+    {"value": "zinc_coating", "label": "Zinc Coating Machine / Line"},
+    {"value": "first_oven", "label": "First Oven"},
+    {"value": "green_epoxy", "label": "Green Epoxy Coating Machine"},
+    {"value": "second_oven", "label": "Second Oven"},
+    {"value": "pipe_filling", "label": "Corrugated Pipe Filling Machine"},
+    {"value": "cement_grouting", "label": "Cement Grouting Machine"},
+    {"value": "packing", "label": "Packing Equipment"},
+]
 
 router = APIRouter(prefix="/api/production/dcp", tags=["DCP Anchor Production"])
 
@@ -126,12 +150,12 @@ def _get_or_create_stock(db: Session, product_size: str, batch_number: str, stag
     return row
 
 
-def _resolve_emp(db: Session, emp_id: Optional[int]) -> tuple[Optional[int], Optional[str]]:
+def _resolve_emp(db: Session, emp_id: Optional[int], fallback_name: Optional[str] = None) -> tuple[Optional[int], Optional[str]]:
     if emp_id:
         emp = db.get(HREmployee, emp_id)
         if emp:
             return emp.id, emp.name
-    return None, None
+    return None, fallback_name
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +233,9 @@ class DCPStageEntryPayload(BaseModel):
     cement_consumption_kg: float = 0
     extra: dict[str, Any] = {}
     operator_id: Optional[int] = None
+    operator_name: Optional[str] = None
+    incharge_id: Optional[int] = None
+    incharge_name: Optional[str] = None
     incharge_id: Optional[int] = None
     remarks: Optional[str] = None
 
@@ -274,6 +301,7 @@ def list_machines(
     if active_only:
         q = q.filter(DCPMachine.is_active == True)
     rows = q.order_by(DCPMachine.category.asc(), DCPMachine.machine_name.asc()).all()
+    act_total_map, bd_map = compute_machine_activity_aggregates(db, DCPMachineDailyActivity)
     return [
         {
             "id": m.id,
@@ -286,6 +314,13 @@ def list_machines(
             "status": m.status,
             "maintenance_details": m.maintenance_details,
             "is_active": m.is_active,
+            "total_running_hours": round(act_total_map.get(m.id, {}).get("running_hours", 0.0), 2),
+            "total_breaktime_hours": round(act_total_map.get(m.id, {}).get("breaktime_hours", 0.0), 2),
+            "total_production_qty": round(act_total_map.get(m.id, {}).get("production_qty", 0.0), 2),
+            "total_production_unit": act_total_map.get(m.id, {}).get("production_unit", "Nos"),
+            "total_breakdown_hours": round(bd_map.get(m.id, {}).get("hours", 0.0), 2),
+            "breakdown_count": bd_map.get(m.id, {}).get("count", 0),
+            "latest_breakdown_time": bd_map.get(m.id, {}).get("latest_time"),
         }
         for m in rows
     ]
@@ -296,12 +331,13 @@ def create_machine(payload: DCPMachinePayload, user: User = Depends(get_current_
     code = payload.machine_code.strip()
     if db.query(DCPMachine).filter(func.lower(DCPMachine.machine_code) == code.lower()).first():
         raise HTTPException(status_code=409, detail=f"Machine code '{code}' already exists.")
-    if payload.category not in MACHINE_CATEGORIES:
+    cat = (payload.category or "").strip()
+    if not cat:
         raise HTTPException(status_code=422, detail="Invalid machine category.")
     obj = DCPMachine(
         machine_name=payload.machine_name.strip(),
         machine_code=code,
-        category=payload.category,
+        category=cat,
         capacity=payload.capacity,
         location=payload.location,
         installation_date=payload.installation_date,
@@ -329,7 +365,7 @@ def update_machine(machine_id: int, payload: DCPMachinePayload, user: User = Dep
         raise HTTPException(status_code=409, detail=f"Machine code '{code}' already exists.")
     obj.machine_name = payload.machine_name.strip()
     obj.machine_code = code
-    obj.category = payload.category
+    obj.category = (payload.category or obj.category).strip()
     obj.capacity = payload.capacity
     obj.location = payload.location
     obj.installation_date = payload.installation_date
@@ -340,6 +376,178 @@ def update_machine(machine_id: int, payload: DCPMachinePayload, user: User = Dep
     _audit(db, "DCPMachine", obj.id, "UPDATE", user, payload.model_dump())
     db.commit()
     return {"id": obj.id}
+
+
+@router.delete("/machines/{machine_id}")
+def delete_machine(machine_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(DCPMachine, machine_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    has_refs = (
+        db.query(DCPStageEntry).filter(DCPStageEntry.machine_id == machine_id).first()
+        or db.query(DCPMachineMaintenance).filter(DCPMachineMaintenance.machine_id == machine_id).first()
+        or db.query(DCPMachineDailyActivity).filter(DCPMachineDailyActivity.machine_id == machine_id).first()
+    )
+    if has_refs:
+        obj.is_active = False
+        obj.status = "Inactive"
+        obj.updated_by = _actor(user)
+        _audit(db, "DCPMachine", obj.id, "DEACTIVATE", user, {"machine_name": obj.machine_name})
+        db.commit()
+        return {"ok": True, "deactivated": True, "message": f"'{obj.machine_name}' has linked records, so it was marked Inactive."}
+    _audit(db, "DCPMachine", obj.id, "DELETE", user, {"machine_name": obj.machine_name, "machine_code": obj.machine_code})
+    db.delete(obj)
+    db.commit()
+    return {"ok": True, "deactivated": False, "message": f"'{obj.machine_name}' deleted."}
+
+
+@router.get("/machine-categories")
+def list_dcp_categories(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return get_setting_categories(db, "dcp_machine_categories", DEFAULT_DCP_CATEGORIES)
+
+
+@router.post("/machine-categories")
+def add_dcp_category(payload: dict[str, str], user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    label = (payload.get("label") or "").strip()
+    if not label:
+        raise HTTPException(status_code=422, detail="Category name is required.")
+    cats = get_setting_categories(db, "dcp_machine_categories", DEFAULT_DCP_CATEGORIES)
+    if any(c["label"].lower() == label.lower() for c in cats):
+        raise HTTPException(status_code=409, detail=f"Category '{label}' already exists.")
+    value = label.lower().replace(" ", "_").replace("/", "_")
+    if any(c["value"] == value for c in cats):
+        value = f"{value}_{len(cats) + 1}"
+    cats.append({"value": value, "label": label})
+    save_setting_categories(db, "dcp_machine_categories", cats, _actor(user))
+    db.commit()
+    return {"ok": True, "categories": cats}
+
+
+@router.put("/machine-categories/rename")
+def rename_dcp_category(payload: SharedCategoryRenamePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    old_name = payload.old_name.strip()
+    new_name = payload.new_name.strip()
+    if not old_name or not new_name:
+        raise HTTPException(status_code=422, detail="Category name is required.")
+    cats = get_setting_categories(db, "dcp_machine_categories", DEFAULT_DCP_CATEGORIES)
+    if any(c["label"].lower() == new_name.lower() and c["value"] != old_name and c["label"].lower() != old_name.lower() for c in cats):
+        raise HTTPException(status_code=409, detail=f"Category '{new_name}' already exists.")
+    for c in cats:
+        if c["value"] == old_name or c["label"].lower() == old_name.lower():
+            c["label"] = new_name
+    save_setting_categories(db, "dcp_machine_categories", cats, _actor(user))
+    db.commit()
+    return {"ok": True, "categories": cats}
+
+
+@router.delete("/machine-categories")
+def delete_dcp_category(value: str = Query(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    target = value.strip()
+    used_count = db.query(DCPMachine).filter(DCPMachine.category == target).count()
+    if used_count > 0:
+        raise HTTPException(status_code=409, detail=f"Cannot delete category because {used_count} machine(s) are assigned to it.")
+    cats = [c for c in get_setting_categories(db, "dcp_machine_categories", DEFAULT_DCP_CATEGORIES) if c["value"] != target]
+    if not cats:
+        raise HTTPException(status_code=400, detail="At least one machine category must remain.")
+    save_setting_categories(db, "dcp_machine_categories", cats, _actor(user))
+    db.commit()
+    return {"ok": True, "categories": cats}
+
+
+@router.get("/machine-activities")
+def list_dcp_machine_activities(
+    machine_id: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    shift: Optional[str] = None,
+    status: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    res = list_shared_machine_activities(db, DCPMachine, DCPMachineDailyActivity, machine_id, date_from, date_to, shift, status, category_attr="category")
+    cat_map = {c["value"]: c["label"] for c in get_setting_categories(db, "dcp_machine_categories", DEFAULT_DCP_CATEGORIES)}
+    res["machine"]["machine_type"] = cat_map.get(res["machine"]["machine_type"], res["machine"]["machine_type"])
+    for a in res["activities"]:
+        a["machine_type"] = cat_map.get(a["machine_type"], a["machine_type"])
+    return res
+
+
+@router.post("/machine-activities")
+def create_dcp_machine_activity(payload: SharedMachineDailyActivityPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    mach = db.get(DCPMachine, payload.machine_id)
+    if not mach:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    validate_shared_activity_payload(payload)
+    obj = DCPMachineDailyActivity(
+        machine_id=mach.id,
+        activity_date=payload.activity_date,
+        shift=payload.shift,
+        start_time=(payload.start_time or "").strip() or None,
+        stop_time=(payload.stop_time or "").strip() or None,
+        operator_name=payload.operator_name.strip(),
+        running_hours=float(payload.running_hours),
+        breaktime_hours=float(payload.breaktime_hours),
+        production_qty=float(payload.production_qty),
+        production_unit=payload.production_unit,
+        machine_status=payload.machine_status,
+        downtime_reason=(payload.downtime_reason or "").strip() or None,
+        maintenance_details=(payload.maintenance_details or "").strip() or None,
+        remarks=(payload.remarks or "").strip() or None,
+        created_by=_actor(user),
+        updated_by=_actor(user),
+    )
+    db.add(obj)
+    db.flush()
+    sync_shared_machine_latest_status(db, mach, DCPMachineDailyActivity)
+    _audit(db, "DCPMachineDailyActivity", obj.id, "CREATE", user, payload.model_dump())
+    db.commit()
+    return serialize_shared_activity(obj, mach, category_attr="category")
+
+
+@router.put("/machine-activities/{activity_id}")
+def update_dcp_machine_activity(activity_id: int, payload: SharedMachineDailyActivityPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(DCPMachineDailyActivity, activity_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Daily activity record not found.")
+    mach = db.get(DCPMachine, payload.machine_id)
+    if not mach:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    validate_shared_activity_payload(payload)
+    obj.machine_id = mach.id
+    obj.activity_date = payload.activity_date
+    obj.shift = payload.shift
+    obj.start_time = (payload.start_time or "").strip() or None
+    obj.stop_time = (payload.stop_time or "").strip() or None
+    obj.operator_name = payload.operator_name.strip()
+    obj.running_hours = float(payload.running_hours)
+    obj.breaktime_hours = float(payload.breaktime_hours)
+    obj.production_qty = float(payload.production_qty)
+    obj.production_unit = payload.production_unit
+    obj.machine_status = payload.machine_status
+    obj.downtime_reason = (payload.downtime_reason or "").strip() or None
+    obj.maintenance_details = (payload.maintenance_details or "").strip() or None
+    obj.remarks = (payload.remarks or "").strip() or None
+    obj.updated_by = _actor(user)
+    db.flush()
+    sync_shared_machine_latest_status(db, mach, DCPMachineDailyActivity)
+    _audit(db, "DCPMachineDailyActivity", obj.id, "UPDATE", user, payload.model_dump())
+    db.commit()
+    return serialize_shared_activity(obj, mach, category_attr="category")
+
+
+@router.delete("/machine-activities/{activity_id}")
+def delete_dcp_machine_activity(activity_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(DCPMachineDailyActivity, activity_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Daily activity record not found.")
+    mach = db.get(DCPMachine, obj.machine_id)
+    _audit(db, "DCPMachineDailyActivity", obj.id, "DELETE", user, {"machine_id": obj.machine_id, "activity_date": str(obj.activity_date)})
+    db.delete(obj)
+    db.flush()
+    if mach:
+        sync_shared_machine_latest_status(db, mach, DCPMachineDailyActivity)
+    db.commit()
+    return {"ok": True, "message": "Daily activity record deleted."}
 
 
 @router.get("/machines/maintenance")
@@ -821,8 +1029,8 @@ def create_entry(payload: DCPStageEntryPayload, user: User = Depends(get_current
         cur.rejected_qty = round(float(cur.rejected_qty or 0) + payload.rejected_qty, 4)
         cur.pending_qty = max(0.0, round(received_before - payload.processed_qty, 4))
 
-    op_id, op_name = _resolve_emp(db, payload.operator_id)
-    inc_id, inc_name = _resolve_emp(db, payload.incharge_id)
+    op_id, op_name = _resolve_emp(db, payload.operator_id, (payload.operator_name or "").strip() or None)
+    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, (payload.incharge_name or "").strip() or None)
 
     entry = DCPStageEntry(
         stage=st,

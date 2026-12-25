@@ -42,6 +42,7 @@ from app.routers import accounts
 from app.routers import hr
 from app.routers import data_verification
 from app.routers import production
+from app.routers import coupler_stock
 from app.routers import production_reports
 from app.routers import micropile
 from app.routers import dcp_anchor
@@ -1736,6 +1737,7 @@ app.include_router(accounts.router)
 app.include_router(hr.router)
 app.include_router(data_verification.router)
 app.include_router(production.router)
+app.include_router(coupler_stock.router)
 app.include_router(production_reports.router)
 app.include_router(micropile.router)
 app.include_router(dcp_anchor.router)

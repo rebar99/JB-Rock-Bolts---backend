@@ -2250,6 +2250,7 @@ class ProdStageStockLedger(Base):
 
 
 
+
 class ProdEntry(Base):
     __tablename__ = "prod_entries"
 
@@ -2293,6 +2294,7 @@ class ProdEntry(Base):
     approved_at = Column(DateTime, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
     updated_by = Column(String(150), nullable=True)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -2325,6 +2327,7 @@ class ProdQualityInspection(Base):
     approved_at = Column(DateTime, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
     updated_by = Column(String(150), nullable=True)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -2352,6 +2355,7 @@ class ProdRejection(Base):
     rework_approved_at = Column(DateTime, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
     updated_by = Column(String(150), nullable=True)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -2386,6 +2390,7 @@ class ProdPacking(Base):
     approved_at = Column(DateTime, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
     updated_by = Column(String(150), nullable=True)
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
@@ -2409,6 +2414,31 @@ class ProdMachineDowntime(Base):
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
 
+
+
+
+class ProdMachineDailyActivity(Base):
+    __tablename__ = "prod_machine_daily_activities"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("prod_machines.id"), nullable=False, index=True)
+    activity_date = Column(Date, nullable=False, index=True)
+    shift = Column(String(30), nullable=False, default="Day Shift", index=True)
+    start_time = Column(String(20), nullable=True)
+    stop_time = Column(String(20), nullable=True)
+    operator_name = Column(String(150), nullable=False)
+    running_hours = Column(Float, nullable=False, default=0.0)
+    breaktime_hours = Column(Float, nullable=False, default=0.0)
+    production_qty = Column(Float, nullable=False, default=0.0)
+    production_unit = Column(String(20), nullable=False, default="Nos")
+    machine_status = Column(String(50), nullable=False, default="Running")
+    downtime_reason = Column(Text, nullable=True)
+    maintenance_details = Column(Text, nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
 class ProdAuditLog(Base):
@@ -2469,6 +2499,30 @@ class MPMachine(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class MPMachineDailyActivity(Base):
+    __tablename__ = "mp_machine_daily_activities"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("mp_machines.id"), nullable=False, index=True)
+    activity_date = Column(Date, nullable=False, index=True)
+    shift = Column(String(30), nullable=False, default="Day Shift", index=True)
+    start_time = Column(String(20), nullable=True)
+    stop_time = Column(String(20), nullable=True)
+    operator_name = Column(String(150), nullable=False)
+    running_hours = Column(Float, nullable=False, default=0.0)
+    breaktime_hours = Column(Float, nullable=False, default=0.0)
+    production_qty = Column(Float, nullable=False, default=0.0)
+    production_unit = Column(String(20), nullable=False, default="Nos")
+    machine_status = Column(String(50), nullable=False, default="Running")
+    downtime_reason = Column(Text, nullable=True)
+    maintenance_details = Column(Text, nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class MPMachineMaintenance(Base):
     __tablename__ = "mp_machine_maintenance"
 
@@ -2484,6 +2538,7 @@ class MPMachineMaintenance(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 
@@ -2511,6 +2566,7 @@ class MPShiftAssignment(Base):
     is_active = Column(Boolean, nullable=False, default=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 class MPRawMaterial(Base):
@@ -2604,6 +2660,7 @@ class MPCuttingEntry(Base):
 
 
 
+
 class MPThreadingEntry(Base):
     __tablename__ = "mp_threading_entries"
 
@@ -2629,6 +2686,7 @@ class MPThreadingEntry(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 
@@ -2662,6 +2720,7 @@ class MPCNCEntry(Base):
 
 
 
+
 class MPPaintingEntry(Base):
     __tablename__ = "mp_painting_entries"
 
@@ -2686,6 +2745,7 @@ class MPPaintingEntry(Base):
 
 
 
+
 class MPDispatch(Base):
     __tablename__ = "mp_dispatches"
 
@@ -2704,6 +2764,7 @@ class MPDispatch(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 
@@ -2733,6 +2794,30 @@ class DCPMachine(Base):
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
 
 
+class DCPMachineDailyActivity(Base):
+    __tablename__ = "dcp_machine_daily_activities"
+
+    id = Column(Integer, primary_key=True, index=True)
+    machine_id = Column(Integer, ForeignKey("dcp_machines.id"), nullable=False, index=True)
+    activity_date = Column(Date, nullable=False, index=True)
+    shift = Column(String(30), nullable=False, default="Day Shift", index=True)
+    start_time = Column(String(20), nullable=True)
+    stop_time = Column(String(20), nullable=True)
+    operator_name = Column(String(150), nullable=False)
+    running_hours = Column(Float, nullable=False, default=0.0)
+    breaktime_hours = Column(Float, nullable=False, default=0.0)
+    production_qty = Column(Float, nullable=False, default=0.0)
+    production_unit = Column(String(20), nullable=False, default="Nos")
+    machine_status = Column(String(50), nullable=False, default="Running")
+    downtime_reason = Column(Text, nullable=True)
+    maintenance_details = Column(Text, nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
 class DCPMachineMaintenance(Base):
     __tablename__ = "dcp_machine_maintenance"
 
@@ -2748,6 +2833,7 @@ class DCPMachineMaintenance(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 class DCPShift(Base):
@@ -2774,6 +2860,7 @@ class DCPShiftAssignment(Base):
     is_active = Column(Boolean, nullable=False, default=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 class DCPSettings(Base):
@@ -2893,6 +2980,7 @@ class DCPStageEntry(Base):
 
 
 
+
 class ProdDispatch(Base):
     __tablename__ = "prod_dispatches"
 
@@ -2913,6 +3001,33 @@ class ProdDispatch(Base):
     created_at = Column(DateTime, server_default=func.now())
 
 
+class ProdCouplerStockTx(Base):
+    __tablename__ = "prod_coupler_stock_tx"
+
+    id = Column(Integer, primary_key=True, index=True)
+    tx_date = Column(Date, nullable=False, index=True)
+    tx_type = Column(String(40), nullable=False, index=True)  # SF_OPENING, CNC_PRODUCTION, PUNCHING_TRANSFER, FF_OPENING, DISPATCH
+    product_size_id = Column(Integer, ForeignKey("prod_product_sizes.id"), nullable=False, index=True)
+    coupler_size = Column(String(80), nullable=False)
+    quantity = Column(Float, nullable=False, default=0.0)
+    issue_qty = Column(Float, nullable=False, default=0.0)
+    final_qty = Column(Float, nullable=False, default=0.0)
+    rejected_qty = Column(Float, nullable=False, default=0.0)
+    unit = Column(String(20), nullable=False, default="Nos")
+    machine_id = Column(Integer, ForeignKey("prod_machines.id"), nullable=True)
+    machine_name = Column(String(150), nullable=True)
+    customer_name = Column(String(200), nullable=True)
+    challan_number = Column(String(100), nullable=True)
+    vehicle_number = Column(String(60), nullable=True)
+    dispatch_id = Column(Integer, nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by = Column(String(150), nullable=True)
+    updated_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+
 class DCPDispatch(Base):
     __tablename__ = "dcp_dispatches"
 
@@ -2931,3 +3046,4 @@ class DCPDispatch(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+

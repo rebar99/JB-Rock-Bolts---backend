@@ -12,10 +12,12 @@ from app.models.models import (
     HREmployee,
     POLineItem,
     ProdAuditLog,
+    ProdCouplerStockTx,
     ProdDispatch,
     ProdEmployeeAssignment,
     ProdEntry,
     ProdMachine,
+    ProdMachineDailyActivity,
     ProdMachineDowntime,
     ProdPacking,
     ProdPlan,
@@ -40,6 +42,7 @@ router = APIRouter(prefix="/api/production", tags=["Production Management"])
 DEFAULT_SETTINGS = {
     "product_categories": ["Standard Coupler", "Non Standard Coupler"],
     "machine_categories": ["Rod Cutting Machine", "Drilling Machine", "CNC Machine", "Punching Machine"],
+    "operator_names": [],
     "rejection_reasons": [
         "Size Not OK",
         "Thread Defect",
@@ -332,6 +335,23 @@ class ShiftPayload(BaseModel):
     is_active: bool = True
 
 
+class MachineDailyActivityPayload(BaseModel):
+    machine_id: int
+    activity_date: date
+    shift: str = "Day Shift"
+    start_time: Optional[str] = None
+    stop_time: Optional[str] = None
+    operator_name: str
+    running_hours: float = 0.0
+    breaktime_hours: float = 0.0
+    production_qty: float = 0.0
+    production_unit: str = "Nos"
+    machine_status: str = "Running"
+    downtime_reason: Optional[str] = None
+    maintenance_details: Optional[str] = None
+    remarks: Optional[str] = None
+
+
 class AssignmentPayload(BaseModel):
     employee_id: int
     machine_id: int
@@ -389,6 +409,7 @@ class ProductionEntryPayload(BaseModel):
     production_type: str = "stock"
     product_size_id: int
     batch_id: Optional[int] = None
+    batch_number: Optional[str] = None
     rods_issued_nos: float = 0.0
     rod_weight_kg: float = 0.0
     wastage_kg: float = 0.0
@@ -564,9 +585,90 @@ def update_settings(payload: dict[str, Any], user: User = Depends(get_current_us
     return _get_settings_dict(db)
 
 
+@router.put("/operator-names")
+def save_operator_names(payload: dict[str, Any], user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    names = payload.get("operator_names")
+    if not isinstance(names, list):
+        raise HTTPException(status_code=422, detail="operator_names must be a list.")
+    cleaned = []
+    seen = set()
+    for n in names:
+        s = str(n or "").strip()
+        if s and s.lower() not in seen:
+            seen.add(s.lower())
+            cleaned.append(s)
+    row = db.query(ProdSetting).filter(ProdSetting.setting_key == "operator_names").first()
+    if not row:
+        row = ProdSetting(setting_key="operator_names", setting_value=json.dumps(cleaned), updated_by=_actor_name(user))
+        db.add(row)
+    else:
+        row.setting_value = json.dumps(cleaned)
+        row.updated_by = _actor_name(user)
+    _log_audit(db, "ProdSetting", None, "UPDATE_OPERATORS", user, new_values={"operator_names": cleaned})
+    db.commit()
+    return {"ok": True, "operator_names": cleaned}
+
+
 # ---------------------------------------------------------------------------
 # PRODUCT SIZES
 # ---------------------------------------------------------------------------
+
+class CategoryRenamePayload(BaseModel):
+    old_name: str
+    new_name: str
+
+
+@router.put("/machine-categories/rename")
+def rename_machine_category(payload: CategoryRenamePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _require_perm(user, db, "can_manage_machines", "Admin permission required to manage machine categories.")
+    old_name = payload.old_name.strip()
+    new_name = payload.new_name.strip()
+    if not old_name or not new_name:
+        raise HTTPException(status_code=422, detail="Category name is required.")
+    settings_dict = _get_settings_dict(db)
+    cats = list(settings_dict.get("machine_categories") or [])
+    if old_name.lower() != new_name.lower() and any(c.lower() == new_name.lower() for c in cats):
+        raise HTTPException(status_code=409, detail=f"Category '{new_name}' already exists.")
+    updated_cats = [new_name if c.lower() == old_name.lower() else c for c in cats]
+    if not any(c.lower() == new_name.lower() for c in updated_cats):
+        updated_cats.append(new_name)
+    row = db.query(ProdSetting).filter(ProdSetting.setting_key == "machine_categories").first()
+    if not row:
+        row = ProdSetting(setting_key="machine_categories", setting_value=json.dumps(updated_cats), updated_by=_actor_name(user))
+        db.add(row)
+    else:
+        row.setting_value = json.dumps(updated_cats)
+        row.updated_by = _actor_name(user)
+    db.query(ProdMachine).filter(ProdMachine.machine_type == old_name).update({"machine_type": new_name, "updated_by": _actor_name(user)})
+    _log_audit(db, "ProdSetting", None, "RENAME_CATEGORY", user, old_values={"name": old_name}, new_values={"name": new_name})
+    db.commit()
+    return {"ok": True, "machine_categories": updated_cats}
+
+
+@router.delete("/machine-categories")
+def delete_machine_category(name: str = Query(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _require_perm(user, db, "can_manage_machines", "Admin permission required to manage machine categories.")
+    target = name.strip()
+    if not target:
+        raise HTTPException(status_code=422, detail="Category name is required.")
+    used_count = db.query(ProdMachine).filter(ProdMachine.machine_type == target).count()
+    if used_count > 0:
+        raise HTTPException(status_code=409, detail=f"Cannot delete '{target}' because {used_count} machine(s) are assigned to it.")
+    settings_dict = _get_settings_dict(db)
+    cats = [c for c in (settings_dict.get("machine_categories") or []) if c.lower() != target.lower()]
+    if not cats:
+        raise HTTPException(status_code=400, detail="At least one machine category must remain.")
+    row = db.query(ProdSetting).filter(ProdSetting.setting_key == "machine_categories").first()
+    if not row:
+        row = ProdSetting(setting_key="machine_categories", setting_value=json.dumps(cats), updated_by=_actor_name(user))
+        db.add(row)
+    else:
+        row.setting_value = json.dumps(cats)
+        row.updated_by = _actor_name(user)
+    _log_audit(db, "ProdSetting", None, "DELETE_CATEGORY", user, old_values={"name": target})
+    db.commit()
+    return {"ok": True, "machine_categories": cats}
+
 
 @router.get("/sizes")
 def list_sizes(active_only: bool = False, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
@@ -650,6 +752,34 @@ def list_machines(
         .all()
     )
     dt_map = {m_id: float(mins or 0) for m_id, mins in downtimes_today}
+    act_rows = (
+        db.query(ProdMachineDailyActivity)
+        .order_by(ProdMachineDailyActivity.id.asc())
+        .all()
+    )
+    act_today_map: dict[int, dict[str, Any]] = {}
+    act_total_map: dict[int, dict[str, Any]] = {}
+    bd_map: dict[int, dict[str, Any]] = {}
+    for a in act_rows:
+        tot_bucket = act_total_map.setdefault(a.machine_id, {"running_hours": 0.0, "breaktime_hours": 0.0, "production_qty": 0.0, "production_unit": a.production_unit or "Nos"})
+        tot_bucket["running_hours"] += float(a.running_hours or 0.0)
+        tot_bucket["breaktime_hours"] += float(a.breaktime_hours or 0.0)
+        tot_bucket["production_qty"] += float(a.production_qty or 0.0)
+        if a.production_unit:
+            tot_bucket["production_unit"] = a.production_unit
+        if a.machine_status == "Breakdown":
+            bd_bucket = bd_map.setdefault(a.machine_id, {"hours": 0.0, "count": 0, "latest_time": None})
+            bd_bucket["hours"] += float(a.breaktime_hours or 0.0)
+            bd_bucket["count"] += 1
+            if a.start_time:
+                bd_bucket["latest_time"] = f"{a.start_time} - {a.stop_time or 'Ongoing'}"
+        if a.activity_date == today:
+            t_bucket = act_today_map.setdefault(a.machine_id, {"running_hours": 0.0, "breaktime_hours": 0.0, "production_qty": 0.0, "production_unit": a.production_unit or "Nos"})
+            t_bucket["running_hours"] += float(a.running_hours or 0.0)
+            t_bucket["breaktime_hours"] += float(a.breaktime_hours or 0.0)
+            t_bucket["production_qty"] += float(a.production_qty or 0.0)
+            if a.production_unit:
+                t_bucket["production_unit"] = a.production_unit
     return [
         {
             "id": m.id,
@@ -664,6 +794,17 @@ def list_machines(
             "description": m.description,
             "daily_working_hours": m.daily_working_hours,
             "today_downtime_minutes": dt_map.get(m.id, 0.0),
+            "today_running_hours": round(act_today_map.get(m.id, {}).get("running_hours", 0.0), 2),
+            "today_breaktime_hours": round(act_today_map.get(m.id, {}).get("breaktime_hours", 0.0), 2),
+            "today_production_qty": round(act_today_map.get(m.id, {}).get("production_qty", 0.0), 2),
+            "today_production_unit": act_today_map.get(m.id, {}).get("production_unit", "Nos"),
+            "total_running_hours": round(act_total_map.get(m.id, {}).get("running_hours", 0.0), 2),
+            "total_breaktime_hours": round(act_total_map.get(m.id, {}).get("breaktime_hours", 0.0), 2),
+            "total_production_qty": round(act_total_map.get(m.id, {}).get("production_qty", 0.0), 2),
+            "total_production_unit": act_total_map.get(m.id, {}).get("production_unit", "Nos"),
+            "total_breakdown_hours": round(bd_map.get(m.id, {}).get("hours", 0.0), 2),
+            "breakdown_count": bd_map.get(m.id, {}).get("count", 0),
+            "latest_breakdown_time": bd_map.get(m.id, {}).get("latest_time"),
             "is_active": m.is_active,
         }
         for m in machines
@@ -711,6 +852,7 @@ def delete_machine(machine_id: int, user: User = Depends(get_current_user), db: 
         db.query(ProdEntry).filter(ProdEntry.machine_id == machine_id).first()
         or db.query(ProdQualityInspection).filter(ProdQualityInspection.machine_id == machine_id).first()
         or db.query(ProdMachineDowntime).filter(ProdMachineDowntime.machine_id == machine_id).first()
+        or db.query(ProdMachineDailyActivity).filter(ProdMachineDailyActivity.machine_id == machine_id).first()
         or db.query(ProdEmployeeAssignment).filter(ProdEmployeeAssignment.machine_id == machine_id).first()
         or db.query(ProdRawMaterialIssue).filter(ProdRawMaterialIssue.machine_id == machine_id).first()
     )
@@ -784,6 +926,202 @@ def create_downtime(payload: DowntimePayload, user: User = Depends(get_current_u
     _log_audit(db, "ProdMachineDowntime", obj.id, "CREATE", user, new_values=payload.model_dump())
     db.commit()
     return {"id": obj.id, "total_downtime_minutes": mins}
+
+
+# ---------------------------------------------------------------------------
+# MACHINE DAILY ACTIVITY & PERFORMANCE HISTORY
+# ---------------------------------------------------------------------------
+
+def _serialize_machine_activity(a: ProdMachineDailyActivity, machine: Optional[ProdMachine] = None) -> dict:
+    return {
+        "id": a.id,
+        "machine_id": a.machine_id,
+        "machine_name": machine.machine_name if machine else "",
+        "machine_code": machine.machine_code if machine else "",
+        "machine_type": machine.machine_type if machine else "",
+        "activity_date": str(a.activity_date),
+        "shift": a.shift,
+        "start_time": a.start_time or "",
+        "stop_time": a.stop_time or "",
+        "operator_name": a.operator_name,
+        "running_hours": float(a.running_hours or 0.0),
+        "breaktime_hours": float(a.breaktime_hours or 0.0),
+        "production_qty": float(a.production_qty or 0.0),
+        "production_unit": a.production_unit or "Nos",
+        "machine_status": a.machine_status,
+        "downtime_reason": a.downtime_reason or "",
+        "maintenance_details": a.maintenance_details or "",
+        "remarks": a.remarks or "",
+        "created_by": a.created_by,
+        "created_at": str(a.created_at) if a.created_at else None,
+        "updated_by": a.updated_by,
+        "updated_at": str(a.updated_at) if a.updated_at else None,
+    }
+
+
+@router.get("/machine-activities")
+def list_machine_activities(
+    machine_id: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    shift: Optional[str] = None,
+    status: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    mach = db.get(ProdMachine, machine_id)
+    if not mach:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+
+    q = db.query(ProdMachineDailyActivity).filter(ProdMachineDailyActivity.machine_id == machine_id)
+    if date_from:
+        q = q.filter(ProdMachineDailyActivity.activity_date >= date_from)
+    if date_to:
+        q = q.filter(ProdMachineDailyActivity.activity_date <= date_to)
+    if shift:
+        q = q.filter(ProdMachineDailyActivity.shift == shift)
+    if status:
+        q = q.filter(ProdMachineDailyActivity.machine_status == status)
+
+    rows = q.order_by(ProdMachineDailyActivity.activity_date.desc(), ProdMachineDailyActivity.id.desc()).all()
+
+    total_running_hours = round(sum(float(r.running_hours or 0.0) for r in rows), 2)
+    total_downtime_hours = round(sum(float(r.breaktime_hours or 0.0) for r in rows), 2)
+    total_production = round(sum(float(r.production_qty or 0.0) for r in rows), 2)
+    working_days = len({r.activity_date for r in rows if float(r.running_hours or 0.0) > 0})
+    unit_counts: dict[str, int] = {}
+    for r in rows:
+        u = r.production_unit or "Nos"
+        unit_counts[u] = unit_counts.get(u, 0) + 1
+    primary_unit = max(unit_counts, key=unit_counts.get) if unit_counts else "Nos"
+
+    return {
+        "machine": {
+            "id": mach.id,
+            "machine_name": mach.machine_name,
+            "machine_code": mach.machine_code,
+            "machine_type": mach.machine_type,
+            "capacity": mach.capacity,
+            "location": mach.location,
+            "status": mach.status,
+            "daily_working_hours": mach.daily_working_hours,
+            "is_active": mach.is_active,
+        },
+        "summary": {
+            "total_running_hours": total_running_hours,
+            "total_downtime_hours": total_downtime_hours,
+            "total_production": total_production,
+            "production_unit": primary_unit,
+            "total_working_days": working_days,
+            "total_records": len(rows),
+        },
+        "activities": [_serialize_machine_activity(r, mach) for r in rows],
+    }
+
+
+def _validate_activity_payload(payload: MachineDailyActivityPayload) -> None:
+    if not (payload.operator_name or "").strip():
+        raise HTTPException(status_code=422, detail="Operator name is required.")
+    if payload.running_hours < 0 or payload.breaktime_hours < 0 or payload.production_qty < 0:
+        raise HTTPException(status_code=422, detail="Hours and production quantity cannot be negative.")
+    if payload.shift not in ("Day Shift", "Night Shift"):
+        raise HTTPException(status_code=422, detail="Shift must be Day Shift or Night Shift.")
+    if payload.production_unit not in ("Nos", "Kg", "Mtr"):
+        raise HTTPException(status_code=422, detail="Production Unit must be Nos, Kg, or Mtr.")
+    if payload.machine_status not in ("Running", "Idle", "Maintenance", "Breakdown"):
+        raise HTTPException(status_code=422, detail="Invalid machine status.")
+
+
+def _sync_machine_latest_status(db: Session, mach: ProdMachine) -> None:
+    latest = (
+        db.query(ProdMachineDailyActivity)
+        .filter(ProdMachineDailyActivity.machine_id == mach.id)
+        .order_by(ProdMachineDailyActivity.activity_date.desc(), ProdMachineDailyActivity.id.desc())
+        .first()
+    )
+    if latest and latest.machine_status:
+        mach.status = latest.machine_status
+
+
+@router.post("/machine-activities")
+def create_machine_activity(payload: MachineDailyActivityPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    mach = db.get(ProdMachine, payload.machine_id)
+    if not mach:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    _validate_activity_payload(payload)
+
+    obj = ProdMachineDailyActivity(
+        machine_id=mach.id,
+        activity_date=payload.activity_date,
+        shift=payload.shift,
+        start_time=(payload.start_time or "").strip() or None,
+        stop_time=(payload.stop_time or "").strip() or None,
+        operator_name=payload.operator_name.strip(),
+        running_hours=float(payload.running_hours),
+        breaktime_hours=float(payload.breaktime_hours),
+        production_qty=float(payload.production_qty),
+        production_unit=payload.production_unit,
+        machine_status=payload.machine_status,
+        downtime_reason=(payload.downtime_reason or "").strip() or None,
+        maintenance_details=(payload.maintenance_details or "").strip() or None,
+        remarks=(payload.remarks or "").strip() or None,
+        created_by=_actor_name(user),
+        updated_by=_actor_name(user),
+    )
+    db.add(obj)
+    db.flush()
+    _sync_machine_latest_status(db, mach)
+    _log_audit(db, "ProdMachineDailyActivity", obj.id, "CREATE", user, new_values=payload.model_dump())
+    db.commit()
+    return _serialize_machine_activity(obj, mach)
+
+
+@router.put("/machine-activities/{activity_id}")
+def update_machine_activity(activity_id: int, payload: MachineDailyActivityPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(ProdMachineDailyActivity, activity_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Daily activity record not found.")
+    mach = db.get(ProdMachine, payload.machine_id)
+    if not mach:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    _validate_activity_payload(payload)
+
+    old = {"activity_date": str(obj.activity_date), "shift": obj.shift, "running_hours": obj.running_hours, "production_qty": obj.production_qty}
+    obj.machine_id = mach.id
+    obj.activity_date = payload.activity_date
+    obj.shift = payload.shift
+    obj.start_time = (payload.start_time or "").strip() or None
+    obj.stop_time = (payload.stop_time or "").strip() or None
+    obj.operator_name = payload.operator_name.strip()
+    obj.running_hours = float(payload.running_hours)
+    obj.breaktime_hours = float(payload.breaktime_hours)
+    obj.production_qty = float(payload.production_qty)
+    obj.production_unit = payload.production_unit
+    obj.machine_status = payload.machine_status
+    obj.downtime_reason = (payload.downtime_reason or "").strip() or None
+    obj.maintenance_details = (payload.maintenance_details or "").strip() or None
+    obj.remarks = (payload.remarks or "").strip() or None
+    obj.updated_by = _actor_name(user)
+    db.flush()
+    _sync_machine_latest_status(db, mach)
+    _log_audit(db, "ProdMachineDailyActivity", obj.id, "UPDATE", user, old_values=old, new_values=payload.model_dump())
+    db.commit()
+    return _serialize_machine_activity(obj, mach)
+
+
+@router.delete("/machine-activities/{activity_id}")
+def delete_machine_activity(activity_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(ProdMachineDailyActivity, activity_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Daily activity record not found.")
+    mach = db.get(ProdMachine, obj.machine_id)
+    _log_audit(db, "ProdMachineDailyActivity", obj.id, "DELETE", user, old_values={"machine_id": obj.machine_id, "activity_date": str(obj.activity_date), "production_qty": obj.production_qty})
+    db.delete(obj)
+    db.flush()
+    if mach:
+        _sync_machine_latest_status(db, mach)
+    db.commit()
+    return {"ok": True, "message": "Daily activity record deleted."}
 
 
 # ---------------------------------------------------------------------------
@@ -1488,8 +1826,8 @@ STAGE_TO_PREV_PENDING = {
 STAGE_TO_NEXT_PENDING = {
     "cutting": "drilling_pending",
     "drilling": "cnc_pending",
-    "cnc": "quality_pending",
-    "punching": "packing_pending",
+    "cnc": "punching_pending",
+    "punching": "finished_goods",
 }
 
 
@@ -1580,8 +1918,6 @@ def create_production_entry(payload: ProductionEntryPayload, user: User = Depend
     sh = db.get(ProdShift, payload.shift_id)
     if not sh or not sh.is_active:
         raise HTTPException(status_code=404, detail="Active shift not found.")
-    if sh.is_closed:
-        raise HTTPException(status_code=422, detail=f"{sh.shift_name} is closed. Reopen shift before adding entries.")
     mach = db.get(ProdMachine, payload.machine_id)
     if not mach or not mach.is_active:
         raise HTTPException(status_code=404, detail="Active machine not found.")
@@ -1661,7 +1997,7 @@ def create_production_entry(payload: ProductionEntryPayload, user: User = Depend
         product_size_id=sz.id,
         coupler_size=sz.coupler_size,
         batch_id=batch.id if batch else None,
-        batch_number=batch.batch_number if batch else None,
+        batch_number=batch.batch_number if batch else ((payload.batch_number or "").strip() or None),
         rod_diameter=batch.rod_diameter if batch else sz.required_rod_diameter,
         cutting_length=sz.cutting_length,
         rods_issued_nos=payload.rods_issued_nos,
@@ -1759,6 +2095,50 @@ def create_production_entry(payload: ProductionEntryPayload, user: User = Depend
         if plan.status == "Planned":
             plan.status = "In Progress"
 
+    # Sync CNC & Punching entries with Coupler Stock Management (Semi Finished & Final Finished)
+    if stage == "cnc" and payload.accepted_qty > 0:
+        db.add(
+            ProdCouplerStockTx(
+                tx_date=payload.production_date,
+                tx_type="CNC_PRODUCTION",
+                product_size_id=sz.id,
+                coupler_size=sz.coupler_size,
+                quantity=payload.accepted_qty,
+                unit="Nos",
+                machine_id=mach.id,
+                machine_name=mach.machine_name,
+                remarks=(payload.remarks or "").strip() or None,
+                created_by=_actor_name(user),
+            )
+        )
+    elif stage == "punching":
+        if payload.rejected_qty > 0:
+            _adjust_stage_stock(
+                db, sz.id, sz.coupler_size, "punching_pending", user, "IN",
+                received_delta=payload.rejected_qty,
+                pending_delta=payload.rejected_qty,
+                reference_type="ProdEntry", reference_id=entry.id,
+                machine_id=mach.id, plan_id=plan.id if plan else None,
+                remarks=f"Rejected / Returned from Punching ({entry_no})",
+            )
+        db.add(
+            ProdCouplerStockTx(
+                tx_date=payload.production_date,
+                tx_type="PUNCHING_TRANSFER",
+                product_size_id=sz.id,
+                coupler_size=sz.coupler_size,
+                quantity=payload.accepted_qty,
+                issue_qty=payload.processed_qty,
+                final_qty=payload.accepted_qty,
+                rejected_qty=payload.rejected_qty,
+                unit="Nos",
+                machine_id=mach.id,
+                machine_name=mach.machine_name,
+                remarks=(payload.remarks or "").strip() or None,
+                created_by=_actor_name(user),
+            )
+        )
+
     _log_audit(db, "ProdEntry", entry.id, "CREATE", user, new_values=payload.model_dump())
     db.commit()
     return {"id": entry.id, "entry_number": entry.entry_number}
@@ -1822,6 +2202,34 @@ def correct_production_entry(entry_id: int, payload: EntryCorrectionPayload, use
             received_delta=diff_rej, rejected_delta=diff_rej, pending_delta=diff_rej,
             reference_type="ProdEntry", reference_id=entry.id, remarks=payload.reason,
         )
+        if entry.stage == "punching":
+            _adjust_stage_stock(
+                db, entry.product_size_id, entry.coupler_size, "punching_pending", user, "CORRECTION",
+                received_delta=diff_rej, pending_delta=diff_rej,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=f"Rejected qty correction ({payload.reason})",
+            )
+
+    if entry.stage in ("cnc", "punching"):
+        tx_type = "CNC_PRODUCTION" if entry.stage == "cnc" else "PUNCHING_TRANSFER"
+        linked_tx = (
+            db.query(ProdCouplerStockTx)
+            .filter(
+                ProdCouplerStockTx.tx_type == tx_type,
+                ProdCouplerStockTx.product_size_id == entry.product_size_id,
+                ProdCouplerStockTx.tx_date == entry.production_date,
+                ProdCouplerStockTx.machine_id == entry.machine_id,
+            )
+            .order_by(ProdCouplerStockTx.id.desc())
+            .first()
+        )
+        if linked_tx:
+            if entry.stage == "cnc":
+                linked_tx.quantity = payload.accepted_qty
+            else:
+                linked_tx.issue_qty = payload.processed_qty
+                linked_tx.final_qty = payload.accepted_qty
+                linked_tx.rejected_qty = payload.rejected_qty
+                linked_tx.quantity = payload.accepted_qty
 
     entry.processed_qty = payload.processed_qty
     entry.accepted_qty = payload.accepted_qty

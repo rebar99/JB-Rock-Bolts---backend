@@ -16,6 +16,7 @@ from app.models.models import (
     MPCuttingEntry,
     MPDispatch,
     MPMachine,
+    MPMachineDailyActivity,
     MPMachineMaintenance,
     MPPaintingEntry,
     MPRawMaterial,
@@ -27,7 +28,24 @@ from app.models.models import (
     User,
 )
 from app.routers.upload_helpers import make_excel_response
+from app.routers.machine_activity_helpers import (
+    SharedCategoryRenamePayload,
+    SharedMachineDailyActivityPayload,
+    compute_machine_activity_aggregates,
+    get_setting_categories,
+    list_shared_machine_activities,
+    save_setting_categories,
+    serialize_shared_activity,
+    sync_shared_machine_latest_status,
+    validate_shared_activity_payload,
+)
 from app.utils.auth import get_current_user
+
+DEFAULT_MP_CATEGORIES = [
+    {"value": "cutting", "label": "Pipe Cutting / Grinder Machine"},
+    {"value": "threading", "label": "Threading Machine"},
+    {"value": "cnc", "label": "CNC Machine"},
+]
 
 router = APIRouter(prefix="/api/production/micropile", tags=["Micropile Production"])
 
@@ -149,7 +167,9 @@ class MPCuttingPayload(BaseModel):
     rejected_qty: float = 0
     wastage: float = 0
     operator_id: Optional[int] = None
+    operator_name: Optional[str] = None
     incharge_id: Optional[int] = None
+    incharge_name: Optional[str] = None
     remarks: Optional[str] = None
 
 
@@ -166,7 +186,9 @@ class MPThreadingPayload(BaseModel):
     rejected_qty: float = 0
     rejection_reason: Optional[str] = None
     operator_id: Optional[int] = None
+    operator_name: Optional[str] = None
     incharge_id: Optional[int] = None
+    incharge_name: Optional[str] = None
     remarks: Optional[str] = None
 
 
@@ -181,7 +203,9 @@ class MPCNCPayload(BaseModel):
     rejected_qty: float = 0
     rejection_reason: Optional[str] = None
     operator_id: Optional[int] = None
+    operator_name: Optional[str] = None
     incharge_id: Optional[int] = None
+    incharge_name: Optional[str] = None
     remarks: Optional[str] = None
 
 
@@ -196,6 +220,7 @@ class MPPaintingPayload(BaseModel):
     accepted_qty: float
     rejected_qty: float = 0
     operator_id: Optional[int] = None
+    operator_name: Optional[str] = None
     remarks: Optional[str] = None
 
 
@@ -243,6 +268,7 @@ def list_machines(
     if active_only:
         q = q.filter(MPMachine.is_active == True)
     rows = q.order_by(MPMachine.category.asc(), MPMachine.machine_name.asc()).all()
+    act_total_map, bd_map = compute_machine_activity_aggregates(db, MPMachineDailyActivity)
     return [
         {
             "id": m.id,
@@ -255,6 +281,13 @@ def list_machines(
             "status": m.status,
             "maintenance_details": m.maintenance_details,
             "is_active": m.is_active,
+            "total_running_hours": round(act_total_map.get(m.id, {}).get("running_hours", 0.0), 2),
+            "total_breaktime_hours": round(act_total_map.get(m.id, {}).get("breaktime_hours", 0.0), 2),
+            "total_production_qty": round(act_total_map.get(m.id, {}).get("production_qty", 0.0), 2),
+            "total_production_unit": act_total_map.get(m.id, {}).get("production_unit", "Nos"),
+            "total_breakdown_hours": round(bd_map.get(m.id, {}).get("hours", 0.0), 2),
+            "breakdown_count": bd_map.get(m.id, {}).get("count", 0),
+            "latest_breakdown_time": bd_map.get(m.id, {}).get("latest_time"),
         }
         for m in rows
     ]
@@ -265,12 +298,13 @@ def create_machine(payload: MPMachinePayload, user: User = Depends(get_current_u
     code = payload.machine_code.strip()
     if db.query(MPMachine).filter(func.lower(MPMachine.machine_code) == code.lower()).first():
         raise HTTPException(status_code=409, detail=f"Machine code '{code}' already exists.")
-    if payload.category not in ("cutting", "threading", "cnc"):
-        raise HTTPException(status_code=422, detail="Category must be cutting, threading, or cnc.")
+    cat = (payload.category or "").strip()
+    if not cat:
+        raise HTTPException(status_code=422, detail="Category is required.")
     obj = MPMachine(
         machine_name=payload.machine_name.strip(),
         machine_code=code,
-        category=payload.category,
+        category=cat,
         capacity=payload.capacity,
         location=payload.location,
         installation_date=payload.installation_date,
@@ -296,7 +330,7 @@ def update_machine(machine_id: int, payload: MPMachinePayload, user: User = Depe
         raise HTTPException(status_code=409, detail=f"Machine code '{code}' already exists.")
     obj.machine_name = payload.machine_name.strip()
     obj.machine_code = code
-    obj.category = payload.category
+    obj.category = (payload.category or obj.category).strip()
     obj.capacity = payload.capacity
     obj.location = payload.location
     obj.installation_date = payload.installation_date
@@ -306,6 +340,175 @@ def update_machine(machine_id: int, payload: MPMachinePayload, user: User = Depe
     obj.updated_by = _actor(user)
     db.commit()
     return {"id": obj.id}
+
+
+@router.delete("/machines/{machine_id}")
+def delete_machine(machine_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(MPMachine, machine_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    has_refs = (
+        db.query(MPCuttingEntry).filter(MPCuttingEntry.machine_id == machine_id).first()
+        or db.query(MPThreadingEntry).filter(MPThreadingEntry.machine_id == machine_id).first()
+        or db.query(MPCNCEntry).filter(MPCNCEntry.machine_id == machine_id).first()
+        or db.query(MPMachineMaintenance).filter(MPMachineMaintenance.machine_id == machine_id).first()
+        or db.query(MPMachineDailyActivity).filter(MPMachineDailyActivity.machine_id == machine_id).first()
+    )
+    if has_refs:
+        obj.is_active = False
+        obj.status = "Inactive"
+        obj.updated_by = _actor(user)
+        db.commit()
+        return {"ok": True, "deactivated": True, "message": f"'{obj.machine_name}' has linked records, so it was marked Inactive."}
+    db.delete(obj)
+    db.commit()
+    return {"ok": True, "deactivated": False, "message": f"'{obj.machine_name}' deleted."}
+
+
+@router.get("/machine-categories")
+def list_mp_categories(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return get_setting_categories(db, "mp_machine_categories", DEFAULT_MP_CATEGORIES)
+
+
+@router.post("/machine-categories")
+def add_mp_category(payload: dict[str, str], user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    label = (payload.get("label") or "").strip()
+    if not label:
+        raise HTTPException(status_code=422, detail="Category name is required.")
+    cats = get_setting_categories(db, "mp_machine_categories", DEFAULT_MP_CATEGORIES)
+    if any(c["label"].lower() == label.lower() for c in cats):
+        raise HTTPException(status_code=409, detail=f"Category '{label}' already exists.")
+    value = label.lower().replace(" ", "_").replace("/", "_")
+    if any(c["value"] == value for c in cats):
+        value = f"{value}_{len(cats) + 1}"
+    cats.append({"value": value, "label": label})
+    save_setting_categories(db, "mp_machine_categories", cats, _actor(user))
+    db.commit()
+    return {"ok": True, "categories": cats}
+
+
+@router.put("/machine-categories/rename")
+def rename_mp_category(payload: SharedCategoryRenamePayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    old_name = payload.old_name.strip()
+    new_name = payload.new_name.strip()
+    if not old_name or not new_name:
+        raise HTTPException(status_code=422, detail="Category name is required.")
+    cats = get_setting_categories(db, "mp_machine_categories", DEFAULT_MP_CATEGORIES)
+    if any(c["label"].lower() == new_name.lower() and c["value"] != old_name and c["label"].lower() != old_name.lower() for c in cats):
+        raise HTTPException(status_code=409, detail=f"Category '{new_name}' already exists.")
+    for c in cats:
+        if c["value"] == old_name or c["label"].lower() == old_name.lower():
+            c["label"] = new_name
+    save_setting_categories(db, "mp_machine_categories", cats, _actor(user))
+    db.commit()
+    return {"ok": True, "categories": cats}
+
+
+@router.delete("/machine-categories")
+def delete_mp_category(value: str = Query(...), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    target = value.strip()
+    used_count = db.query(MPMachine).filter(MPMachine.category == target).count()
+    if used_count > 0:
+        raise HTTPException(status_code=409, detail=f"Cannot delete category because {used_count} machine(s) are assigned to it.")
+    cats = [c for c in get_setting_categories(db, "mp_machine_categories", DEFAULT_MP_CATEGORIES) if c["value"] != target]
+    if not cats:
+        raise HTTPException(status_code=400, detail="At least one machine category must remain.")
+    save_setting_categories(db, "mp_machine_categories", cats, _actor(user))
+    db.commit()
+    return {"ok": True, "categories": cats}
+
+
+@router.get("/machine-activities")
+def list_mp_machine_activities(
+    machine_id: int,
+    date_from: Optional[date] = None,
+    date_to: Optional[date] = None,
+    shift: Optional[str] = None,
+    status: Optional[str] = None,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    res = list_shared_machine_activities(db, MPMachine, MPMachineDailyActivity, machine_id, date_from, date_to, shift, status, category_attr="category")
+    cat_map = {c["value"]: c["label"] for c in get_setting_categories(db, "mp_machine_categories", DEFAULT_MP_CATEGORIES)}
+    res["machine"]["machine_type"] = cat_map.get(res["machine"]["machine_type"], res["machine"]["machine_type"])
+    for a in res["activities"]:
+        a["machine_type"] = cat_map.get(a["machine_type"], a["machine_type"])
+    return res
+
+
+@router.post("/machine-activities")
+def create_mp_machine_activity(payload: SharedMachineDailyActivityPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    mach = db.get(MPMachine, payload.machine_id)
+    if not mach:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    validate_shared_activity_payload(payload)
+    obj = MPMachineDailyActivity(
+        machine_id=mach.id,
+        activity_date=payload.activity_date,
+        shift=payload.shift,
+        start_time=(payload.start_time or "").strip() or None,
+        stop_time=(payload.stop_time or "").strip() or None,
+        operator_name=payload.operator_name.strip(),
+        running_hours=float(payload.running_hours),
+        breaktime_hours=float(payload.breaktime_hours),
+        production_qty=float(payload.production_qty),
+        production_unit=payload.production_unit,
+        machine_status=payload.machine_status,
+        downtime_reason=(payload.downtime_reason or "").strip() or None,
+        maintenance_details=(payload.maintenance_details or "").strip() or None,
+        remarks=(payload.remarks or "").strip() or None,
+        created_by=_actor(user),
+        updated_by=_actor(user),
+    )
+    db.add(obj)
+    db.flush()
+    sync_shared_machine_latest_status(db, mach, MPMachineDailyActivity)
+    db.commit()
+    return serialize_shared_activity(obj, mach, category_attr="category")
+
+
+@router.put("/machine-activities/{activity_id}")
+def update_mp_machine_activity(activity_id: int, payload: SharedMachineDailyActivityPayload, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(MPMachineDailyActivity, activity_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Daily activity record not found.")
+    mach = db.get(MPMachine, payload.machine_id)
+    if not mach:
+        raise HTTPException(status_code=404, detail="Machine not found.")
+    validate_shared_activity_payload(payload)
+    obj.machine_id = mach.id
+    obj.activity_date = payload.activity_date
+    obj.shift = payload.shift
+    obj.start_time = (payload.start_time or "").strip() or None
+    obj.stop_time = (payload.stop_time or "").strip() or None
+    obj.operator_name = payload.operator_name.strip()
+    obj.running_hours = float(payload.running_hours)
+    obj.breaktime_hours = float(payload.breaktime_hours)
+    obj.production_qty = float(payload.production_qty)
+    obj.production_unit = payload.production_unit
+    obj.machine_status = payload.machine_status
+    obj.downtime_reason = (payload.downtime_reason or "").strip() or None
+    obj.maintenance_details = (payload.maintenance_details or "").strip() or None
+    obj.remarks = (payload.remarks or "").strip() or None
+    obj.updated_by = _actor(user)
+    db.flush()
+    sync_shared_machine_latest_status(db, mach, MPMachineDailyActivity)
+    db.commit()
+    return serialize_shared_activity(obj, mach, category_attr="category")
+
+
+@router.delete("/machine-activities/{activity_id}")
+def delete_mp_machine_activity(activity_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    obj = db.get(MPMachineDailyActivity, activity_id)
+    if not obj:
+        raise HTTPException(status_code=404, detail="Daily activity record not found.")
+    mach = db.get(MPMachine, obj.machine_id)
+    db.delete(obj)
+    db.flush()
+    if mach:
+        sync_shared_machine_latest_status(db, mach, MPMachineDailyActivity)
+    db.commit()
+    return {"ok": True, "message": "Daily activity record deleted."}
 
 
 class MPRawMaterialIssuePayload(BaseModel):
@@ -744,8 +947,8 @@ def create_cutting(payload: MPCuttingPayload, user: User = Depends(get_current_u
     if abs((payload.accepted_qty + payload.rejected_qty) - payload.total_pieces_cut) > 1e-4:
         raise HTTPException(status_code=422, detail="Accepted + Rejected must equal Total Pieces Cut.")
 
-    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
-    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, None)
+    op_id, op_name = _resolve_emp(db, payload.operator_id, (payload.operator_name or "").strip() or None)
+    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, (payload.incharge_name or "").strip() or None)
 
     rm.issued_qty_nos = round(float(rm.issued_qty_nos or 0) + payload.total_pipes_issued, 4)
     rm.issued_weight_kg = round(float(rm.issued_weight_kg or 0) + payload.total_weight_issued, 4)
@@ -844,8 +1047,8 @@ def create_threading(payload: MPThreadingPayload, user: User = Depends(get_curre
     cur.rejected_qty = round(float(cur.rejected_qty or 0) + payload.rejected_qty, 4)
     cur.pending_qty = max(0.0, round(prev_pending - payload.actual_threading_qty, 4))
 
-    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
-    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, None)
+    op_id, op_name = _resolve_emp(db, payload.operator_id, (payload.operator_name or "").strip() or None)
+    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, (payload.incharge_name or "").strip() or None)
 
     entry = MPThreadingEntry(
         production_date=payload.production_date,
@@ -934,8 +1137,8 @@ def create_cnc(payload: MPCNCPayload, user: User = Depends(get_current_user), db
     cur.rejected_qty = round(float(cur.rejected_qty or 0) + payload.rejected_qty, 4)
     cur.pending_qty = max(0.0, round(prev_pending - payload.actual_processed_qty, 4))
 
-    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
-    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, None)
+    op_id, op_name = _resolve_emp(db, payload.operator_id, (payload.operator_name or "").strip() or None)
+    inc_id, inc_name = _resolve_emp(db, payload.incharge_id, (payload.incharge_name or "").strip() or None)
     size_label = f"{payload.pipe_diameter.strip()} / {payload.pipe_length.strip()}".strip(" /")
 
     entry = MPCNCEntry(
@@ -1021,7 +1224,7 @@ def create_painting(payload: MPPaintingPayload, user: User = Depends(get_current
     cur.rejected_qty = round(float(cur.rejected_qty or 0) + payload.rejected_qty, 4)
     cur.pending_qty = max(0.0, round(prev_pending - payload.actual_painted_qty, 4))
 
-    op_id, op_name = _resolve_emp(db, payload.operator_id, None)
+    op_id, op_name = _resolve_emp(db, payload.operator_id, (payload.operator_name or "").strip() or None)
     size_label = f"{payload.pipe_diameter.strip()} / {payload.pipe_length.strip()}".strip(" /")
 
     entry = MPPaintingEntry(
