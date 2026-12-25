@@ -1026,6 +1026,26 @@ async def lifespan(app: FastAPI):
                     "ADD COLUMN freight_gst_type VARCHAR(20) NOT NULL DEFAULT 'With GST'"
                 ))
                 logger.info("[Migration] Added store_purchase_order_details.freight_gst_type")
+            if inspect(conn).has_table("store_purchase_order_lines"):
+                po_line_cols = {c["name"] for c in inspect(conn).get_columns("store_purchase_order_lines")}
+                for col_name, col_def in [
+                    ("gst_rate", "FLOAT NOT NULL DEFAULT 0"),
+                    ("gst_amount", "FLOAT NOT NULL DEFAULT 0"),
+                    ("total_amount", "FLOAT NOT NULL DEFAULT 0"),
+                ]:
+                    if col_name not in po_line_cols:
+                        conn.execute(text(f"ALTER TABLE store_purchase_order_lines ADD COLUMN {col_name} {col_def}"))
+                        logger.info(f"[Migration] Added store_purchase_order_lines.{col_name}")
+            if inspect(conn).has_table("store_work_order_lines"):
+                wo_line_cols = {c["name"] for c in inspect(conn).get_columns("store_work_order_lines")}
+                for col_name, col_def in [
+                    ("gst_rate", "FLOAT NOT NULL DEFAULT 0"),
+                    ("gst_amount", "FLOAT NOT NULL DEFAULT 0"),
+                    ("total_amount", "FLOAT NOT NULL DEFAULT 0"),
+                ]:
+                    if col_name not in wo_line_cols:
+                        conn.execute(text(f"ALTER TABLE store_work_order_lines ADD COLUMN {col_name} {col_def}"))
+                        logger.info(f"[Migration] Added store_work_order_lines.{col_name}")
             if inspect(conn).has_table("store_work_orders"):
                 wo_cols = {c["name"] for c in inspect(conn).get_columns("store_work_orders")}
                 if "freight_charges" not in wo_cols:
@@ -1174,6 +1194,34 @@ async def lifespan(app: FastAPI):
                         conn.execute(text("ALTER TABLE site_dpr_lines ADD COLUMN line_date DATE NULL"))
             except Exception as e:
                 logger.warning(f"[Migration] Monthly DPR schema migration skipped: {e}")
+
+            # Separate product sizes per production unit (coupler, micropile, dcp)
+            try:
+                insp = inspect(conn)
+                if insp.has_table("prod_product_sizes"):
+                    ps_cols = {c["name"] for c in insp.get_columns("prod_product_sizes")}
+                    if "unit" not in ps_cols:
+                        conn.execute(text("ALTER TABLE prod_product_sizes ADD COLUMN unit VARCHAR(40) NOT NULL DEFAULT 'coupler'"))
+                        logger.info("[Migration] Added prod_product_sizes.unit")
+                    indexes = insp.get_indexes("prod_product_sizes")
+                    for idx in indexes:
+                        idx_name = idx.get("name")
+                        idx_cols = idx.get("column_names") or []
+                        if idx.get("unique") and idx_cols == ["coupler_size"] and idx_name:
+                            try:
+                                conn.execute(text(f"ALTER TABLE prod_product_sizes DROP INDEX {idx_name}"))
+                                logger.info(f"[Migration] Dropped old unique index prod_product_sizes.{idx_name}")
+                            except Exception:
+                                pass
+                    indexes_after = {idx.get("name") for idx in insp.get_indexes("prod_product_sizes")}
+                    if "uq_prod_product_sizes_unit_size" not in indexes_after:
+                        try:
+                            conn.execute(text("ALTER TABLE prod_product_sizes ADD UNIQUE INDEX uq_prod_product_sizes_unit_size (unit, coupler_size)"))
+                            logger.info("[Migration] Added prod_product_sizes.uq_prod_product_sizes_unit_size")
+                        except Exception:
+                            pass
+            except Exception as e:
+                logger.warning(f"[Migration] prod_product_sizes.unit migration skipped: {e}")
     except Exception:
         logger.exception("Could not ensure store PO freight GST schema; API startup aborted.")
         raise

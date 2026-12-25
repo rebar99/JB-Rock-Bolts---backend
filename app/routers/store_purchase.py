@@ -1891,6 +1891,7 @@ class OrderLinePayload(BaseModel):
 
 
     unit_rate: float = Field(default=0, ge=0)
+    gst_rate: float = Field(default=0, ge=0, le=100)
 
 
 
@@ -2156,6 +2157,7 @@ class MaterialReceiptLinePayload(BaseModel):
     variance_quantity: Optional[float] = Field(default=None)
     uom: str = Field(default="Nos", max_length=50)
     unit_rate: float = Field(default=0, ge=0)
+    gst_rate: float = Field(default=0, ge=0, le=100)
     manual_meter_quantity: Optional[float] = Field(default=None, ge=0)
     is_meter_entry: Optional[bool] = Field(default=False)
 
@@ -3405,6 +3407,10 @@ def _repair_legacy_first_stage(order: StorePurchaseOrder, db: Session) -> bool:
 
 
 
+def _po_company_label(order: StorePurchaseOrder) -> str:
+    return "JBEC" if "jbec" in (order.company or "").lower() else "Re-Bar"
+
+
 def _notify_po_user(user_id: int | None, title: str, message: str, order: StorePurchaseOrder, db=None):
     if not user_id:
         return
@@ -4465,12 +4471,19 @@ def act_on_approval(order_id: int, payload: ApprovalActionPayload, user: User = 
 
 
     # Mark any earlier pending notifications for this order as read so the actor never sees stale popups
+    company_label = _po_company_label(order)
     db.query(StorePONotification).filter(
         StorePONotification.order_id == order.id,
         StorePONotification.title.in_([
             "New Purchase Order Pending Approval",
+            "New Re-Bar Purchase Order Pending Approval",
+            "New JBEC Purchase Order Pending Approval",
             "Purchase Order Awaiting Final Approval",
+            "Re-Bar Purchase Order Awaiting Final Approval",
+            "JBEC Purchase Order Awaiting Final Approval",
             "Purchase Order Resubmitted",
+            "Re-Bar Purchase Order Resubmitted",
+            "JBEC Purchase Order Resubmitted",
         ]),
         StorePONotification.is_read == False,
     ).update({"is_read": True}, synchronize_session=False)
@@ -4493,8 +4506,8 @@ def act_on_approval(order_id: int, payload: ApprovalActionPayload, user: User = 
         rejected_by = "Final Approved By" if row.workflow_role == "approved_by" else "Approved By"
         # 1. Notify Prepared By ONLY if Prepared By is NOT the person who rejected it!
         if primary_creator_id and primary_creator_id != user.id:
-            _notify_po_user(primary_creator_id, "Purchase Order Rejected",
-                f"PO {order.order_number} was rejected by {rejected_by}. Reason: {row.rejection_reason}", order, db=db)
+            _notify_po_user(primary_creator_id, f"{company_label} Purchase Order Rejected",
+                f"[{company_label} PO] PO {order.order_number} was rejected by {rejected_by}. Reason: {row.rejection_reason}", order, db=db)
         
         # 2. When Final Approved By rejects, notify Approved By (stage 1 approvers)
         # Exclude: creator (already notified above), AND user.id (the person who rejected it)!
@@ -4511,13 +4524,13 @@ def act_on_approval(order_id: int, payload: ApprovalActionPayload, user: User = 
                 if a.approver_id in creator_user_ids or (creator_name and (a.approver_name or "").strip().lower() == creator_name):
                     continue
                 notified_stage1.add(a.approver_id)
-                _notify_po_user(a.approver_id, "Purchase Order Rejected",
-                    f"PO {order.order_number} was rejected by Final Approved By. Reason: {row.rejection_reason}", order, db=db)
+                _notify_po_user(a.approver_id, f"{company_label} Purchase Order Rejected",
+                    f"[{company_label} PO] PO {order.order_number} was rejected by Final Approved By. Reason: {row.rejection_reason}", order, db=db)
 
     elif order.status == "Finally Approved":
         # 1. Notify Prepared By (single notification, skip if creator is the actor)
         if primary_creator_id and primary_creator_id != user.id:
-            _notify_po_user(primary_creator_id, "Purchase Order Finally Approved", f"PO {order.order_number} is finally approved.", order, db=db)
+            _notify_po_user(primary_creator_id, f"{company_label} Purchase Order Finally Approved", f"[{company_label} PO] PO {order.order_number} is finally approved.", order, db=db)
         
         # 2. Notify Approved By (stage 1 approvers), excluding actor and creator
         stage1 = [a for a in order.approvals if a.approval_cycle == order.approval_cycle and (a.level_order == 1 or a.workflow_role in {"checked_by", "approver"})]
@@ -4530,17 +4543,17 @@ def act_on_approval(order_id: int, payload: ApprovalActionPayload, user: User = 
             if a.approver_id in creator_user_ids or (creator_name and (a.approver_name or "").strip().lower() == creator_name):
                 continue
             notified_stage1.add(a.approver_id)
-            _notify_po_user(a.approver_id, "Purchase Order Finally Approved", f"PO {order.order_number} is finally approved.", order, db=db)
+            _notify_po_user(a.approver_id, f"{company_label} Purchase Order Finally Approved", f"[{company_label} PO] PO {order.order_number} is finally approved.", order, db=db)
 
     elif forwarded_to_id:
 
 
 
-        _notify_po_user(forwarded_to_id, "Purchase Order Awaiting Final Approval",
+        _notify_po_user(forwarded_to_id, f"{company_label} Purchase Order Awaiting Final Approval",
 
 
 
-            f"PO {order.order_number} was approved by Approved By and is awaiting your final approval.", order, db=db)
+            f"[{company_label} PO] PO {order.order_number} was approved by Approved By and is awaiting your final approval.", order, db=db)
 
 
 
@@ -9039,23 +9052,14 @@ def _create_order_impl(payload: OrderPayload, user: User, db: Session):
 
 
     subtotal = round(sum(line.quantity * line.unit_rate for line in payload.items), 2)
-
-
-
-
-
-
-
-    gst_amount = round(subtotal * payload.gst_rate / 100, 2)
-
-
-
-
-
-
-
+    has_line_gst = any(float(getattr(line, "gst_rate", 0) or 0) > 0 for line in payload.items)
+    if has_line_gst:
+        gst_amount = round(sum(round(line.quantity * line.unit_rate, 2) * float(line.gst_rate or 0) / 100 for line in payload.items), 2)
+    else:
+        gst_amount = round(subtotal * payload.gst_rate / 100, 2)
     freight_charges = round(float(payload.freight_charges or 0), 2)
-    freight_gst = round(freight_charges * payload.gst_rate / 100, 2) if payload.freight_gst_type == "With GST" else 0
+    freight_gst_rate = 18.0 if has_line_gst else float(payload.gst_rate or 0)
+    freight_gst = round(freight_charges * freight_gst_rate / 100, 2) if payload.freight_gst_type == "With GST" else 0
     grand_total = round(subtotal + gst_amount + freight_charges + freight_gst + payload.round_off, 2)
 
 
@@ -9305,14 +9309,10 @@ def _create_order_impl(payload: OrderPayload, user: User, db: Session):
 
 
             quantity=line.quantity, uom=line.uom.strip() or "Nos", unit_rate=line.unit_rate,
-
-
-
-
-
-
-
             amount=round(line.quantity * line.unit_rate, 2),
+            gst_rate=float(getattr(line, "gst_rate", 0) or 0),
+            gst_amount=round(round(line.quantity * line.unit_rate, 2) * float(getattr(line, "gst_rate", 0) or 0) / 100, 2),
+            total_amount=round(round(line.quantity * line.unit_rate, 2) * (1 + float(getattr(line, "gst_rate", 0) or 0) / 100), 2),
 
 
 
@@ -9431,11 +9431,12 @@ def _create_order_impl(payload: OrderPayload, user: User, db: Session):
         raise HTTPException(status_code=500, detail=f"Database error saving PO: {exc}")
 
     if applicable_levels:
+        company_label = _po_company_label(order)
         first_approvers = {a.approver_id for a in order.approvals
                            if a.approval_cycle == order.approval_cycle and a.workflow_role in {"checked_by", "approver"}}
         for approver_id in first_approvers:
-            _notify_po_user(approver_id, "New Purchase Order Pending Approval",
-                            f"PO {order.order_number} submitted by {user.name} is awaiting your approval.", order, db=db)
+            _notify_po_user(approver_id, f"New {company_label} Purchase Order Pending Approval",
+                            f"[{company_label} PO] PO {order.order_number} submitted by {user.name} is awaiting your approval.", order, db=db)
 
     # Auto-advance the sequence counter for this company if order number matched or exceeded next_number
     try:
@@ -9727,14 +9728,11 @@ def update_order(order_id: int, payload: OrderPayload, user: User = Depends(stor
 
 
     subtotal = round(sum(line.quantity * line.unit_rate for line in payload.items), 2)
-
-
-
-
-
-
-
-    gst_amount = round(subtotal * payload.gst_rate / 100, 2)
+    has_line_gst = any(float(getattr(line, "gst_rate", 0) or 0) > 0 for line in payload.items)
+    if has_line_gst:
+        gst_amount = round(sum(round(line.quantity * line.unit_rate, 2) * float(line.gst_rate or 0) / 100 for line in payload.items), 2)
+    else:
+        gst_amount = round(subtotal * payload.gst_rate / 100, 2)
 
 
 
@@ -9782,7 +9780,7 @@ def update_order(order_id: int, payload: OrderPayload, user: User = Depends(stor
 
 
 
-    detail.subtotal = subtotal; detail.gst_amount = gst_amount; detail.freight_charges = round(float(payload.freight_charges or 0), 2); freight_gst = round(detail.freight_charges * payload.gst_rate / 100, 2) if payload.freight_gst_type == "With GST" else 0; detail.grand_total = round(subtotal + gst_amount + detail.freight_charges + freight_gst + payload.round_off, 2)
+    detail.subtotal = subtotal; detail.gst_amount = gst_amount; detail.freight_charges = round(float(payload.freight_charges or 0), 2); freight_gst_rate = 18.0 if has_line_gst else float(payload.gst_rate or 0); freight_gst = round(detail.freight_charges * freight_gst_rate / 100, 2) if payload.freight_gst_type == "With GST" else 0; detail.grand_total = round(subtotal + gst_amount + detail.freight_charges + freight_gst + payload.round_off, 2)
 
 
 
@@ -9815,14 +9813,10 @@ def update_order(order_id: int, payload: OrderPayload, user: User = Depends(stor
 
 
             quantity=line.quantity, uom=line.uom.strip() or "Nos", unit_rate=line.unit_rate,
-
-
-
-
-
-
-
-            amount=round(line.quantity * line.unit_rate, 2))
+            amount=round(line.quantity * line.unit_rate, 2),
+            gst_rate=float(getattr(line, "gst_rate", 0) or 0),
+            gst_amount=round(round(line.quantity * line.unit_rate, 2) * float(getattr(line, "gst_rate", 0) or 0) / 100, 2),
+            total_amount=round(round(line.quantity * line.unit_rate, 2) * (1 + float(getattr(line, "gst_rate", 0) or 0) / 100), 2))
 
 
 
@@ -9990,11 +9984,12 @@ def update_order(order_id: int, payload: OrderPayload, user: User = Depends(stor
 
 
 
-                _notify_po_user(approval.approver_id, "Purchase Order Resubmitted",
+                company_label = _po_company_label(order)
+                _notify_po_user(approval.approver_id, f"{company_label} Purchase Order Resubmitted",
 
 
 
-                    f"PO {order.order_number} was edited by Prepared By and resubmitted for your approval.", order, db=db)
+                    f"[{company_label} PO] PO {order.order_number} was edited by Prepared By and resubmitted for your approval.", order, db=db)
 
 
 
@@ -10213,9 +10208,10 @@ def short_close_order(
             if a.approver_id
         }
 
-    notif_title = f"PO Short Closed — {order.order_number}"
+    company_label = _po_company_label(order)
+    notif_title = f"{company_label} PO Short Closed — {order.order_number}"
     notif_msg = (
-        f"Purchase Order {order.order_number} ({order.supplier}) has been Short Closed by {actor}. "
+        f"[{company_label} PO] Purchase Order {order.order_number} ({order.supplier}) has been Short Closed by {actor}. "
         f"Reason: {reason}"
     )
     for uid in approver_user_ids:
@@ -10505,6 +10501,26 @@ def _build_signature_config_inner(order: StorePurchaseOrder, db):
 
 
 
+    def _valid_sig_url(*candidates):
+        from pathlib import Path
+        for url in candidates:
+            if not url:
+                continue
+            rel = str(url).replace("/api/", "").lstrip("/")
+            if rel.startswith("uploads/") and Path(rel).exists():
+                return url
+        return None
+
+    cb_sig_url = _valid_sig_url(
+        cb_approval.signature_url if cb_approval else None,
+        first_config.checked_by_signature_url if first_config else None,
+    ) if cb_approval else None
+
+    ab_sig_url = _valid_sig_url(
+        ab_approval.signature_url if ab_approval else None,
+        final_config.approved_by_signature_url if final_config else None,
+    ) if ab_approval else None
+
     return {
 
 
@@ -10525,7 +10541,7 @@ def _build_signature_config_inner(order: StorePurchaseOrder, db):
 
 
 
-            "signature_url": cb_approval.signature_url if cb_approval else None,
+            "signature_url": cb_sig_url,
 
 
 
@@ -10557,7 +10573,7 @@ def _build_signature_config_inner(order: StorePurchaseOrder, db):
 
 
 
-            "signature_url": ab_approval.signature_url if ab_approval else None,
+            "signature_url": ab_sig_url,
 
 
 
@@ -10992,6 +11008,9 @@ def _order_response(order: StorePurchaseOrder, db=None):
                 "uom": line.uom,
                 "unit_rate": line.unit_rate,
                 "amount": line.amount,
+                "gst_rate": getattr(line, "gst_rate", 0) or 0,
+                "gst_amount": getattr(line, "gst_amount", 0) or 0,
+                "total_amount": getattr(line, "total_amount", 0) or line.amount,
             }
             for line in order.line_items
             for grp, stk in [(_inventory_group_and_item(session, line.item_description) if session else (None, line.item_description))]
@@ -11107,6 +11126,9 @@ def _material_receipt_response(receipt: StorePurchaseMaterialReceipt):
                 "uom": line.uom,
                 "unit_rate": line.unit_rate,
                 "amount": line.amount,
+                "gst_rate": getattr(line, "gst_rate", 0) or 0,
+                "gst_amount": getattr(line, "gst_amount", 0) or 0,
+                "total_amount": getattr(line, "total_amount", 0) or line.amount,
                 "gst_rate": float(getattr(line, "gst_rate", 0) or 0),
                 "gst_amount": float(getattr(line, "gst_amount", 0) or 0),
                 "freight_amount": float(getattr(line, "freight_amount", 0) or 0),

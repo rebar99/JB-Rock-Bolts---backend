@@ -43,6 +43,7 @@ class WorkOrderLinePayload(BaseModel):
     quantity: float | None = None
     rate: float | None = None
     amount: float = Field(default=0, ge=0)
+    gst_rate: float = Field(default=0, ge=0, le=100)
 
 
 class WorkOrderPayload(BaseModel):
@@ -181,22 +182,37 @@ def _assign_wo_approvals(wo: StoreWorkOrder, db: Session) -> None:
         )
 
 
+def _valid_wo_sig_url(*candidates):
+    from pathlib import Path
+    for url in candidates:
+        if not url:
+            continue
+        rel = str(url).replace("/api/", "").lstrip("/")
+        if rel.startswith("uploads/") and Path(rel).exists():
+            return url
+    return None
+
+
 def _wo_signature_config(wo: StoreWorkOrder, db: Session) -> dict:
     prepared_rows = db.query(WOPreparedBySignature).order_by(WOPreparedBySignature.display_order, WOPreparedBySignature.id).all()
     prepared_by_list = [
-        {"id": r.id, "user_id": r.user_id, "user_name": r.user_name, "signature_url": r.signature_url}
+        {"id": r.id, "user_id": r.user_id, "user_name": r.user_name, "signature_url": _valid_wo_sig_url(r.signature_url)}
         for r in prepared_rows
     ]
     cycle_rows = [a for a in (wo.approvals or []) if int(a.approval_cycle or 1) == int(wo.approval_cycle or 1)]
     s1 = next((a for a in cycle_rows if a.level_order == 1 or a.workflow_role == "checked_by"), None)
     s2 = next((a for a in cycle_rows if a.level_order == 2 or a.workflow_role == "approved_by"), None)
 
+    level = db.get(WOApprovalLevel, s1.level_id) if (s1 and s1.level_id) else None
+    if not level and s2 and s2.level_id:
+        level = db.get(WOApprovalLevel, s2.level_id)
+
     checked_by = None
     if s1:
         checked_by = {
             "user_id": s1.approver_id,
             "user_name": s1.approver_name,
-            "signature_url": s1.signature_url,
+            "signature_url": _valid_wo_sig_url(s1.signature_url, level.checked_by_signature_url if level else None),
             "approved": s1.action == "Approved",
             "action_at": s1.action_at.isoformat() if s1.action_at else None,
         }
@@ -205,7 +221,7 @@ def _wo_signature_config(wo: StoreWorkOrder, db: Session) -> dict:
         approved_by = {
             "user_id": s2.approver_id,
             "user_name": s2.approver_name,
-            "signature_url": s2.signature_url,
+            "signature_url": _valid_wo_sig_url(s2.signature_url, level.approved_by_signature_url if level else None),
             "approved": s2.action == "Approved",
             "action_at": s2.action_at.isoformat() if s2.action_at else None,
         }
@@ -213,7 +229,7 @@ def _wo_signature_config(wo: StoreWorkOrder, db: Session) -> dict:
         approved_by = {
             "user_id": s1.next_approver_id,
             "user_name": s1.next_approver_name,
-            "signature_url": s1.next_signature_url,
+            "signature_url": _valid_wo_sig_url(s1.next_signature_url, level.approved_by_signature_url if level else None),
             "approved": False,
             "action_at": None,
         }
@@ -277,6 +293,9 @@ def _serialize_wo(wo: StoreWorkOrder, db: Session) -> dict:
                 "quantity": line.quantity,
                 "rate": line.rate,
                 "amount": line.amount,
+                "gst_rate": getattr(line, "gst_rate", 0) or 0,
+                "gst_amount": getattr(line, "gst_amount", 0) or 0,
+                "total_amount": getattr(line, "total_amount", 0) or line.amount,
             }
             for line in (wo.line_items or [])
         ],
@@ -724,7 +743,11 @@ def create_work_order(payload: WorkOrderPayload, user: User = Depends(store_admi
         seq_cfg.next_number += 1
 
     basic_amount = sum(float(line.amount or 0) for line in payload.items)
-    gst_amount = round(basic_amount * (float(payload.gst_rate or 0) / 100.0), 2)
+    has_line_gst = any(float(getattr(line, "gst_rate", 0) or 0) > 0 for line in payload.items)
+    if has_line_gst:
+        gst_amount = round(sum(float(line.amount or 0) * float(getattr(line, "gst_rate", 0) or 0) / 100.0 for line in payload.items), 2)
+    else:
+        gst_amount = round(basic_amount * (float(payload.gst_rate or 0) / 100.0), 2)
     freight_charges = round(float(payload.freight_charges or 0), 2)
     total_amount = round(basic_amount + gst_amount + freight_charges, 2)
 
@@ -761,6 +784,10 @@ def create_work_order(payload: WorkOrderPayload, user: User = Depends(store_admi
     db.flush()
 
     for idx, item in enumerate(payload.items, start=1):
+        line_amt = float(item.amount or 0)
+        line_gst_rate = float(getattr(item, "gst_rate", 0) or 0)
+        line_gst_amt = round(line_amt * line_gst_rate / 100.0, 2)
+        line_tot_amt = round(line_amt + line_gst_amt, 2)
         db.add(
             StoreWorkOrderLine(
                 work_order_id=wo.id,
@@ -768,7 +795,10 @@ def create_work_order(payload: WorkOrderPayload, user: User = Depends(store_admi
                 description=item.description.strip(),
                 quantity=item.quantity,
                 rate=item.rate,
-                amount=float(item.amount or 0),
+                amount=line_amt,
+                gst_rate=line_gst_rate,
+                gst_amount=line_gst_amt,
+                total_amount=line_tot_amt,
             )
         )
 
@@ -795,7 +825,11 @@ def update_work_order(wo_id: int, payload: WorkOrderPayload, user: User = Depend
         raise HTTPException(status_code=409, detail="Approved Work Orders cannot be edited.")
 
     basic_amount = sum(float(line.amount or 0) for line in payload.items)
-    gst_amount = round(basic_amount * (float(payload.gst_rate or 0) / 100.0), 2)
+    has_line_gst = any(float(getattr(line, "gst_rate", 0) or 0) > 0 for line in payload.items)
+    if has_line_gst:
+        gst_amount = round(sum(float(line.amount or 0) * float(getattr(line, "gst_rate", 0) or 0) / 100.0 for line in payload.items), 2)
+    else:
+        gst_amount = round(basic_amount * (float(payload.gst_rate or 0) / 100.0), 2)
     freight_charges = round(float(payload.freight_charges or 0), 2)
     total_amount = round(basic_amount + gst_amount + freight_charges, 2)
 
@@ -827,6 +861,10 @@ def update_work_order(wo_id: int, payload: WorkOrderPayload, user: User = Depend
 
     db.query(StoreWorkOrderLine).filter_by(work_order_id=wo.id).delete()
     for idx, item in enumerate(payload.items, start=1):
+        line_amt = float(item.amount or 0)
+        line_gst_rate = float(getattr(item, "gst_rate", 0) or 0)
+        line_gst_amt = round(line_amt * line_gst_rate / 100.0, 2)
+        line_tot_amt = round(line_amt + line_gst_amt, 2)
         db.add(
             StoreWorkOrderLine(
                 work_order_id=wo.id,
@@ -834,7 +872,10 @@ def update_work_order(wo_id: int, payload: WorkOrderPayload, user: User = Depend
                 description=item.description.strip(),
                 quantity=item.quantity,
                 rate=item.rate,
-                amount=float(item.amount or 0),
+                amount=line_amt,
+                gst_rate=line_gst_rate,
+                gst_amount=line_gst_amt,
+                total_amount=line_tot_amt,
             )
         )
 

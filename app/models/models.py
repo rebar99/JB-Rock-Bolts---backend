@@ -400,6 +400,9 @@ class StorePurchaseOrderLine(Base):
     uom = Column(String(50), nullable=False, default="Nos")
     unit_rate = Column(Float, nullable=False, default=0)
     amount = Column(Float, nullable=False, default=0)
+    gst_rate = Column(Float, nullable=False, default=0, server_default="0")
+    gst_amount = Column(Float, nullable=False, default=0, server_default="0")
+    total_amount = Column(Float, nullable=False, default=0, server_default="0")
 
     order = relationship("StorePurchaseOrder", back_populates="line_items")
 
@@ -540,6 +543,9 @@ class StoreWorkOrderLine(Base):
     quantity = Column(Float, nullable=True)
     rate = Column(Float, nullable=True)
     amount = Column(Float, nullable=False, default=0)
+    gst_rate = Column(Float, nullable=False, default=0, server_default="0")
+    gst_amount = Column(Float, nullable=False, default=0, server_default="0")
+    total_amount = Column(Float, nullable=False, default=0, server_default="0")
 
     work_order = relationship("StoreWorkOrder", back_populates="line_items")
 
@@ -2058,11 +2064,13 @@ class ProdSetting(Base):
 
 class ProdProductSize(Base):
     __tablename__ = "prod_product_sizes"
+    __table_args__ = (UniqueConstraint("unit", "coupler_size", name="uq_prod_product_sizes_unit_size"),)
 
     id = Column(Integer, primary_key=True, index=True)
+    unit = Column(String(40), nullable=False, default="coupler", index=True)  # coupler, micropile, dcp
     product_name = Column(String(200), nullable=False, default="Rebar Coupler")
     product_category = Column(String(150), nullable=False, default="Standard Coupler")
-    coupler_size = Column(String(80), nullable=False, unique=True, index=True)
+    coupler_size = Column(String(80), nullable=False, index=True)
     required_rod_diameter = Column(String(80), nullable=False, default="")
     cutting_length = Column(String(80), nullable=False, default="")
     drilling_specs = Column(Text, nullable=True)

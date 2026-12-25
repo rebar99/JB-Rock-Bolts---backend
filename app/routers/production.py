@@ -43,6 +43,8 @@ DEFAULT_SETTINGS = {
     "product_categories": ["Standard Coupler", "Non Standard Coupler"],
     "machine_categories": ["Rod Cutting Machine", "Drilling Machine", "CNC Machine", "Punching Machine"],
     "operator_names": [],
+    "operator_names_micropile": [],
+    "operator_names_dcp": [],
     "rejection_reasons": [
         "Size Not OK",
         "Thread Defect",
@@ -301,6 +303,7 @@ def _parse_hhmm_minutes(t1: str, t2: str) -> float:
 # ---------------------------------------------------------------------------
 
 class ProductSizePayload(BaseModel):
+    unit: str = "coupler"
     product_name: str = "Rebar Coupler"
     product_category: str = "Standard Coupler"
     coupler_size: str
@@ -585,11 +588,33 @@ def update_settings(payload: dict[str, Any], user: User = Depends(get_current_us
     return _get_settings_dict(db)
 
 
+VALID_PROD_UNITS = {"coupler", "micropile", "dcp"}
+
+
+def _normalize_unit(unit: Optional[str]) -> str:
+    u = str(unit or "coupler").strip().lower()
+    if u in ("micropipe", "micro_pipe", "micro-pipe", "micro_pile", "micro-pile"):
+        u = "micropile"
+    if u not in VALID_PROD_UNITS:
+        return "coupler"
+    return u
+
+
+def _operator_setting_key(unit: str) -> str:
+    if unit == "micropile":
+        return "operator_names_micropile"
+    if unit == "dcp":
+        return "operator_names_dcp"
+    return "operator_names"
+
+
 @router.put("/operator-names")
 def save_operator_names(payload: dict[str, Any], user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     names = payload.get("operator_names")
     if not isinstance(names, list):
         raise HTTPException(status_code=422, detail="operator_names must be a list.")
+    unit = _normalize_unit(payload.get("unit"))
+    setting_key = _operator_setting_key(unit)
     cleaned = []
     seen = set()
     for n in names:
@@ -597,16 +622,16 @@ def save_operator_names(payload: dict[str, Any], user: User = Depends(get_curren
         if s and s.lower() not in seen:
             seen.add(s.lower())
             cleaned.append(s)
-    row = db.query(ProdSetting).filter(ProdSetting.setting_key == "operator_names").first()
+    row = db.query(ProdSetting).filter(ProdSetting.setting_key == setting_key).first()
     if not row:
-        row = ProdSetting(setting_key="operator_names", setting_value=json.dumps(cleaned), updated_by=_actor_name(user))
+        row = ProdSetting(setting_key=setting_key, setting_value=json.dumps(cleaned), updated_by=_actor_name(user))
         db.add(row)
     else:
         row.setting_value = json.dumps(cleaned)
         row.updated_by = _actor_name(user)
-    _log_audit(db, "ProdSetting", None, "UPDATE_OPERATORS", user, new_values={"operator_names": cleaned})
+    _log_audit(db, "ProdSetting", None, "UPDATE_OPERATORS", user, new_values={"unit": unit, setting_key: cleaned})
     db.commit()
-    return {"ok": True, "operator_names": cleaned}
+    return {"ok": True, "unit": unit, "operator_names": cleaned}
 
 
 # ---------------------------------------------------------------------------
@@ -671,13 +696,21 @@ def delete_machine_category(name: str = Query(...), user: User = Depends(get_cur
 
 
 @router.get("/sizes")
-def list_sizes(active_only: bool = False, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def list_sizes(
+    active_only: bool = False,
+    unit: Optional[str] = "coupler",
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     q = db.query(ProdProductSize)
+    norm_unit = _normalize_unit(unit)
+    q = q.filter(ProdProductSize.unit == norm_unit)
     if active_only:
         q = q.filter(ProdProductSize.is_active.is_(True))
     return [
         {
             "id": s.id,
+            "unit": s.unit,
             "product_name": s.product_name,
             "product_category": s.product_category,
             "coupler_size": s.coupler_size,
@@ -700,16 +733,26 @@ def create_size(payload: ProductSizePayload, user: User = Depends(get_current_us
     _require_perm(user, db, "can_manage_settings", "Permission required to manage product sizes.")
     size_clean = payload.coupler_size.strip()
     if not size_clean:
-        raise HTTPException(status_code=422, detail="Coupler size is required.")
-    if db.query(ProdProductSize).filter(func.lower(ProdProductSize.coupler_size) == size_clean.lower()).first():
-        raise HTTPException(status_code=409, detail=f"Coupler size '{size_clean}' already exists.")
-    obj = ProdProductSize(**payload.model_dump(), created_by=_actor_name(user), updated_by=_actor_name(user))
-    obj.coupler_size = size_clean
+        raise HTTPException(status_code=422, detail="Size is required.")
+    norm_unit = _normalize_unit(payload.unit)
+    if (
+        db.query(ProdProductSize)
+        .filter(
+            ProdProductSize.unit == norm_unit,
+            func.lower(ProdProductSize.coupler_size) == size_clean.lower(),
+        )
+        .first()
+    ):
+        raise HTTPException(status_code=409, detail=f"Size '{size_clean}' already exists for {norm_unit}.")
+    data = payload.model_dump()
+    data["unit"] = norm_unit
+    data["coupler_size"] = size_clean
+    obj = ProdProductSize(**data, created_by=_actor_name(user), updated_by=_actor_name(user))
     db.add(obj)
     db.flush()
-    _log_audit(db, "ProdProductSize", obj.id, "CREATE", user, new_values=payload.model_dump())
+    _log_audit(db, "ProdProductSize", obj.id, "CREATE", user, new_values=data)
     db.commit()
-    return {"id": obj.id, "coupler_size": obj.coupler_size}
+    return {"id": obj.id, "unit": obj.unit, "coupler_size": obj.coupler_size}
 
 
 @router.put("/sizes/{size_id}")
@@ -718,13 +761,31 @@ def update_size(size_id: int, payload: ProductSizePayload, user: User = Depends(
     obj = db.get(ProdProductSize, size_id)
     if not obj:
         raise HTTPException(status_code=404, detail="Product size not found.")
-    old = {"coupler_size": obj.coupler_size, "cutting_length": obj.cutting_length, "is_active": obj.is_active}
-    for k, v in payload.model_dump().items():
+    norm_unit = _normalize_unit(payload.unit or obj.unit)
+    size_clean = payload.coupler_size.strip()
+    if not size_clean:
+        raise HTTPException(status_code=422, detail="Size is required.")
+    dup = (
+        db.query(ProdProductSize)
+        .filter(
+            ProdProductSize.unit == norm_unit,
+            func.lower(ProdProductSize.coupler_size) == size_clean.lower(),
+            ProdProductSize.id != size_id,
+        )
+        .first()
+    )
+    if dup:
+        raise HTTPException(status_code=409, detail=f"Size '{size_clean}' already exists for {norm_unit}.")
+    old = {"unit": obj.unit, "coupler_size": obj.coupler_size, "cutting_length": obj.cutting_length, "is_active": obj.is_active}
+    data = payload.model_dump()
+    data["unit"] = norm_unit
+    data["coupler_size"] = size_clean
+    for k, v in data.items():
         setattr(obj, k, v)
     obj.updated_by = _actor_name(user)
-    _log_audit(db, "ProdProductSize", obj.id, "UPDATE", user, old_values=old, new_values=payload.model_dump())
+    _log_audit(db, "ProdProductSize", obj.id, "UPDATE", user, old_values=old, new_values=data)
     db.commit()
-    return {"ok": True, "id": obj.id}
+    return {"ok": True, "id": obj.id, "unit": obj.unit}
 
 
 # ---------------------------------------------------------------------------
