@@ -3765,11 +3765,12 @@ def delete_approval_level(level_id: int, _: User = Depends(require_super_admin),
 
     if not level: raise HTTPException(status_code=404, detail="Approval level not found.")
 
-
-
-
-
-
+    used_count = db.query(StorePurchaseOrderApproval).filter(StorePurchaseOrderApproval.level_id == level_id).count()
+    if used_count > 0:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot delete '{level.name}' because it is already used by {used_count} PO approval record(s). Disable it instead (click Edit → uncheck Enabled)."
+        )
 
     db.delete(level); db.commit(); _clear_approval_caches(); return {"message": "Approval level deleted."}
 

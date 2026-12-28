@@ -31,7 +31,7 @@ from app.models.models import (
     User,
 )
 from app.services import hr_leave
-from app.routers.upload_helpers import make_excel_response, read_upload_bytes, save_upload_bytes, style_header_row
+from app.routers.upload_helpers import delete_uploaded_file, make_excel_response, read_upload_bytes, save_upload_bytes, style_header_row
 from app.utils.auth import get_current_user, application_role, get_hr_department, require_super_admin, user_hr_department_access, user_hr_allowed_depts
 from app import notifications
 
@@ -1590,9 +1590,12 @@ async def upload_employee_doc(
         "profile": "profile_image_url",
         "qualification": "qualification_doc_url",
     }
+    old_url = getattr(emp, field_map[doc_type], None)
     setattr(emp, field_map[doc_type], url)
     emp.updated_by = current_user.name
     db.commit()
+    if old_url and old_url != url:
+        delete_uploaded_file(old_url)
     try:
         doc_labels = {
             "aadhaar": "Aadhaar Card",
@@ -1618,6 +1621,58 @@ async def upload_employee_doc(
     except Exception:
         pass
     return {"url": url, "doc_type": doc_type}
+
+
+@router.delete("/employees/{emp_id}/upload/{doc_type}")
+def delete_employee_doc(
+    emp_id: int,
+    doc_type: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    valid_types = {"aadhaar", "pan", "bank", "profile", "qualification"}
+    if doc_type not in valid_types:
+        raise HTTPException(400, f"doc_type must be one of: {valid_types}")
+    emp = _get_dept_employee(db, emp_id, dept)
+    field_map = {
+        "aadhaar": "aadhaar_doc_url",
+        "pan": "pan_doc_url",
+        "bank": "bank_doc_url",
+        "profile": "profile_image_url",
+        "qualification": "qualification_doc_url",
+    }
+    doc_labels = {
+        "aadhaar": "Aadhaar Card",
+        "pan": "PAN Card",
+        "bank": "Bank Document",
+        "profile": "Profile Photo",
+        "qualification": "Qualification Document",
+    }
+    doc_label = doc_labels.get(doc_type, doc_type.title())
+    old_url = getattr(emp, field_map[doc_type], None)
+    setattr(emp, field_map[doc_type], None)
+    emp.updated_by = current_user.name
+    db.commit()
+    if old_url:
+        delete_uploaded_file(old_url)
+    try:
+        log = SystemLog(
+            action="Employee Document Deleted",
+            entity_type="HREmployee",
+            entity_id=emp.id,
+            entity_name=emp.name,
+            details=f"{doc_label} deleted for {emp.name} ({emp.employee_code}) by {current_user.name}.",
+            user=current_user.name,
+            workspace=_hr_log_workspace(dept),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {"message": f"{doc_label} deleted successfully", "doc_type": doc_type}
 
 
 # ─────────────────────────────────────────────
