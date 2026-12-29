@@ -433,9 +433,14 @@ class EntryCorrectionPayload(BaseModel):
     accepted_qty: float
     rejected_qty: float = 0.0
     wastage_kg: float = 0.0
+    production_date: Optional[date] = None
+    shift_id: Optional[int] = None
+    product_size_id: Optional[int] = None
+    operator_name: Optional[str] = None
+    incharge_name: Optional[str] = None
     rejection_reason: Optional[str] = None
     remarks: Optional[str] = None
-    reason: str
+    reason: Optional[str] = "Edited via Production Entry form"
 
 
 class QualityInspectionPayload(BaseModel):
@@ -2230,45 +2235,244 @@ def correct_production_entry(entry_id: int, payload: EntryCorrectionPayload, use
         raise HTTPException(status_code=404, detail="Production entry not found.")
     if abs((payload.accepted_qty + payload.rejected_qty) - payload.processed_qty) > 1e-4:
         raise HTTPException(status_code=422, detail="Accepted + Rejected must equal Processed Qty.")
-    if not payload.reason.strip():
-        raise HTTPException(status_code=422, detail="Correction reason is mandatory.")
+    reason_text = (payload.reason or "").strip() or "Edited via Production Entry form"
 
     old_vals = {
+        "production_date": str(entry.production_date),
+        "shift_id": entry.shift_id,
+        "product_size_id": entry.product_size_id,
+        "coupler_size": entry.coupler_size,
         "processed_qty": entry.processed_qty,
         "accepted_qty": entry.accepted_qty,
         "rejected_qty": entry.rejected_qty,
         "wastage_kg": entry.wastage_kg,
+        "operator_name": entry.operator_name,
+        "incharge_name": entry.incharge_name,
     }
-    diff_proc = payload.processed_qty - float(entry.processed_qty or 0)
-    diff_acc = payload.accepted_qty - float(entry.accepted_qty or 0)
-    diff_rej = payload.rejected_qty - float(entry.rejected_qty or 0)
+    old_proc = float(entry.processed_qty or 0)
+    old_acc = float(entry.accepted_qty or 0)
+    old_rej = float(entry.rejected_qty or 0)
+    old_size_id = entry.product_size_id
+    old_size_name = entry.coupler_size
+    old_date = entry.production_date
+
+    new_size_id = payload.product_size_id or old_size_id
+    new_size_name = old_size_name
+    if new_size_id != old_size_id:
+        sz = db.get(ProdSize, new_size_id)
+        if not sz:
+            raise HTTPException(status_code=404, detail="Selected product size not found.")
+        new_size_name = sz.coupler_size
 
     prev_stage = STAGE_TO_PREV_PENDING[entry.stage]
     next_stage = STAGE_TO_NEXT_PENDING[entry.stage]
-    if prev_stage and diff_proc != 0:
-        _adjust_stage_stock(
-            db, entry.product_size_id, entry.coupler_size, prev_stage, user, "CORRECTION",
-            processed_delta=diff_proc, pending_delta=-diff_proc,
-            reference_type="ProdEntry", reference_id=entry.id, remarks=payload.reason,
-        )
-    if diff_acc != 0:
-        _adjust_stage_stock(
-            db, entry.product_size_id, entry.coupler_size, next_stage, user, "CORRECTION",
-            received_delta=diff_acc, pending_delta=diff_acc,
-            reference_type="ProdEntry", reference_id=entry.id, remarks=payload.reason,
-        )
-    if diff_rej != 0:
-        _adjust_stage_stock(
-            db, entry.product_size_id, entry.coupler_size, "rejected_stock", user, "CORRECTION",
-            received_delta=diff_rej, rejected_delta=diff_rej, pending_delta=diff_rej,
-            reference_type="ProdEntry", reference_id=entry.id, remarks=payload.reason,
-        )
-        if entry.stage == "punching":
+
+    if new_size_id != old_size_id:
+        if next_stage and old_acc > 0:
             _adjust_stage_stock(
-                db, entry.product_size_id, entry.coupler_size, "punching_pending", user, "CORRECTION",
-                received_delta=diff_rej, pending_delta=diff_rej,
-                reference_type="ProdEntry", reference_id=entry.id, remarks=f"Rejected qty correction ({payload.reason})",
+                db, old_size_id, old_size_name, next_stage, user, "CORRECTION",
+                received_delta=-old_acc, pending_delta=-old_acc,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
             )
+        if entry.stage == "punching" and old_rej > 0:
+            _adjust_stage_stock(
+                db, old_size_id, old_size_name, "punching_pending", user, "CORRECTION",
+                received_delta=-old_rej, pending_delta=-old_rej,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+        if prev_stage and old_proc > 0:
+            _adjust_stage_stock(
+                db, old_size_id, old_size_name, prev_stage, user, "CORRECTION",
+                processed_delta=-old_proc, accepted_delta=-old_acc, rejected_delta=-old_rej, pending_delta=old_proc,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+        if old_rej > 0:
+            _adjust_stage_stock(
+                db, old_size_id, old_size_name, "rejected_stock", user, "CORRECTION",
+                received_delta=-old_rej, rejected_delta=-old_rej, pending_delta=-old_rej,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+
+        if prev_stage and payload.processed_qty > 0:
+            _adjust_stage_stock(
+                db, new_size_id, new_size_name, prev_stage, user, "CORRECTION",
+                processed_delta=payload.processed_qty, accepted_delta=payload.accepted_qty,
+                rejected_delta=payload.rejected_qty, pending_delta=-payload.processed_qty,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+        if next_stage and payload.accepted_qty > 0:
+            _adjust_stage_stock(
+                db, new_size_id, new_size_name, next_stage, user, "CORRECTION",
+                received_delta=payload.accepted_qty, pending_delta=payload.accepted_qty,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+        if payload.rejected_qty > 0:
+            _adjust_stage_stock(
+                db, new_size_id, new_size_name, "rejected_stock", user, "CORRECTION",
+                received_delta=payload.rejected_qty, rejected_delta=payload.rejected_qty, pending_delta=payload.rejected_qty,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+            if entry.stage == "punching":
+                _adjust_stage_stock(
+                    db, new_size_id, new_size_name, "punching_pending", user, "CORRECTION",
+                    received_delta=payload.rejected_qty, pending_delta=payload.rejected_qty,
+                    reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+                )
+    else:
+        diff_proc = payload.processed_qty - old_proc
+        diff_acc = payload.accepted_qty - old_acc
+        diff_rej = payload.rejected_qty - old_rej
+        if prev_stage and diff_proc != 0:
+            _adjust_stage_stock(
+                db, old_size_id, old_size_name, prev_stage, user, "CORRECTION",
+                processed_delta=diff_proc, pending_delta=-diff_proc,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+        if diff_acc != 0:
+            _adjust_stage_stock(
+                db, old_size_id, old_size_name, next_stage, user, "CORRECTION",
+                received_delta=diff_acc, pending_delta=diff_acc,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+        if diff_rej != 0:
+            _adjust_stage_stock(
+                db, old_size_id, old_size_name, "rejected_stock", user, "CORRECTION",
+                received_delta=diff_rej, rejected_delta=diff_rej, pending_delta=diff_rej,
+                reference_type="ProdEntry", reference_id=entry.id, remarks=reason_text,
+            )
+            if entry.stage == "punching":
+                _adjust_stage_stock(
+                    db, old_size_id, old_size_name, "punching_pending", user, "CORRECTION",
+                    received_delta=diff_rej, pending_delta=diff_rej,
+                    reference_type="ProdEntry", reference_id=entry.id, remarks=f"Rejected qty correction ({reason_text})",
+                )
+
+    if entry.stage in ("cnc", "punching"):
+        tx_type = "CNC_PRODUCTION" if entry.stage == "cnc" else "PUNCHING_TRANSFER"
+        linked_tx = (
+            db.query(ProdCouplerStockTx)
+            .filter(
+                ProdCouplerStockTx.tx_type == tx_type,
+                ProdCouplerStockTx.product_size_id == old_size_id,
+                ProdCouplerStockTx.tx_date == old_date,
+                ProdCouplerStockTx.machine_id == entry.machine_id,
+            )
+            .order_by(ProdCouplerStockTx.id.desc())
+            .first()
+        )
+        if linked_tx:
+            linked_tx.product_size_id = new_size_id
+            linked_tx.coupler_size = new_size_name
+            if payload.production_date:
+                linked_tx.tx_date = payload.production_date
+            if entry.stage == "cnc":
+                linked_tx.quantity = payload.accepted_qty
+            else:
+                linked_tx.issue_qty = payload.processed_qty
+                linked_tx.final_qty = payload.accepted_qty
+                linked_tx.rejected_qty = payload.rejected_qty
+                linked_tx.quantity = payload.accepted_qty
+
+    if payload.production_date:
+        entry.production_date = payload.production_date
+    if payload.shift_id:
+        sh = db.get(ProdShift, payload.shift_id)
+        if sh:
+            entry.shift_id = sh.id
+            entry.shift_name = sh.shift_name
+    entry.product_size_id = new_size_id
+    entry.coupler_size = new_size_name
+    if payload.operator_name is not None:
+        entry.operator_name = payload.operator_name.strip() or None
+    if payload.incharge_name is not None:
+        entry.incharge_name = payload.incharge_name.strip() or None
+    entry.processed_qty = payload.processed_qty
+    entry.accepted_qty = payload.accepted_qty
+    entry.rejected_qty = payload.rejected_qty
+    entry.wastage_kg = payload.wastage_kg
+    entry.rejection_reason = payload.rejection_reason or entry.rejection_reason
+    entry.remarks = payload.remarks or entry.remarks
+    entry.updated_by = _actor_name(user)
+
+    _log_audit(db, "ProdEntry", entry.id, "CORRECTION", user, old_values=old_vals, new_values=payload.model_dump(), reason=reason_text)
+    db.commit()
+    return {"ok": True}
+
+
+@router.delete("/entries/{entry_id}")
+def delete_production_entry(entry_id: int, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    _require_perm(user, db, "can_correct_entries", "Authorized delete permission required.")
+    entry = db.get(ProdEntry, entry_id)
+    if not entry:
+        raise HTTPException(status_code=404, detail="Production entry not found.")
+
+    proc_qty = float(entry.processed_qty or 0)
+    acc_qty = float(entry.accepted_qty or 0)
+    rej_qty = float(entry.rejected_qty or 0)
+    wast_kg = float(entry.wastage_kg or 0)
+
+    next_stage = STAGE_TO_NEXT_PENDING.get(entry.stage)
+    if next_stage and acc_qty > 0:
+        _adjust_stage_stock(
+            db, entry.product_size_id, entry.coupler_size, next_stage, user, "DELETE",
+            received_delta=-acc_qty, pending_delta=-acc_qty,
+            reference_type="ProdEntry", reference_id=entry.id,
+            remarks=f"Deleted production entry {entry.entry_number}",
+        )
+
+    if entry.stage == "punching" and rej_qty > 0:
+        _adjust_stage_stock(
+            db, entry.product_size_id, entry.coupler_size, "punching_pending", user, "DELETE",
+            received_delta=-rej_qty, pending_delta=-rej_qty,
+            reference_type="ProdEntry", reference_id=entry.id,
+            remarks=f"Deleted punching return ({entry.entry_number})",
+        )
+
+    prev_stage = STAGE_TO_PREV_PENDING.get(entry.stage)
+    if prev_stage and proc_qty > 0:
+        _adjust_stage_stock(
+            db, entry.product_size_id, entry.coupler_size, prev_stage, user, "DELETE",
+            processed_delta=-proc_qty,
+            accepted_delta=-acc_qty,
+            rejected_delta=-rej_qty,
+            pending_delta=proc_qty,
+            reference_type="ProdEntry", reference_id=entry.id,
+            remarks=f"Restored from deleted entry {entry.entry_number}",
+        )
+
+    if rej_qty > 0:
+        _adjust_stage_stock(
+            db, entry.product_size_id, entry.coupler_size, "rejected_stock", user, "DELETE",
+            received_delta=-rej_qty, rejected_delta=-rej_qty, pending_delta=-rej_qty,
+            reference_type="ProdEntry", reference_id=entry.id,
+            remarks=f"Deleted production entry {entry.entry_number}",
+        )
+        db.query(ProdRejection).filter(ProdRejection.source_entry_id == entry.id).delete(synchronize_session=False)
+
+    if wast_kg > 0:
+        _adjust_stage_stock(
+            db, entry.product_size_id, entry.coupler_size, "wastage_stock", user, "DELETE",
+            received_delta=-wast_kg, pending_delta=-wast_kg,
+            reference_type="ProdEntry", reference_id=entry.id,
+            remarks=f"Deleted wastage from {entry.entry_number}",
+        )
+
+    if entry.plan_id and entry.stage == "cutting" and acc_qty > 0:
+        plan = db.get(ProdPlan, entry.plan_id)
+        if plan:
+            plan.produced_quantity = max(0.0, round(float(plan.produced_quantity or 0) - acc_qty, 4))
+
+    if entry.batch_id and entry.stage == "cutting":
+        batch = db.get(ProdRawMaterialBatch, entry.batch_id)
+        if batch:
+            rods = float(entry.rods_issued_nos or 0)
+            wt = float(entry.rod_weight_kg or 0)
+            batch.consumed_rods_nos = max(0.0, round(float(batch.consumed_rods_nos or 0) - rods, 4))
+            batch.consumed_weight_kg = max(0.0, round(float(batch.consumed_weight_kg or 0) - wt, 4))
+            batch.wastage_kg = max(0.0, round(float(batch.wastage_kg or 0) - wast_kg, 4))
+            batch.available_rods_nos = round(float(batch.available_rods_nos or 0) + rods, 4)
+            batch.available_weight_kg = round(float(batch.available_weight_kg or 0) + wt, 4)
+            batch.status = "Available" if batch.consumed_rods_nos <= 0 else "Partially Issued"
 
     if entry.stage in ("cnc", "punching"):
         tx_type = "CNC_PRODUCTION" if entry.stage == "cnc" else "PUNCHING_TRANSFER"
@@ -2279,30 +2483,26 @@ def correct_production_entry(entry_id: int, payload: EntryCorrectionPayload, use
                 ProdCouplerStockTx.product_size_id == entry.product_size_id,
                 ProdCouplerStockTx.tx_date == entry.production_date,
                 ProdCouplerStockTx.machine_id == entry.machine_id,
+                ProdCouplerStockTx.quantity == acc_qty,
             )
             .order_by(ProdCouplerStockTx.id.desc())
             .first()
         )
         if linked_tx:
-            if entry.stage == "cnc":
-                linked_tx.quantity = payload.accepted_qty
-            else:
-                linked_tx.issue_qty = payload.processed_qty
-                linked_tx.final_qty = payload.accepted_qty
-                linked_tx.rejected_qty = payload.rejected_qty
-                linked_tx.quantity = payload.accepted_qty
+            db.delete(linked_tx)
 
-    entry.processed_qty = payload.processed_qty
-    entry.accepted_qty = payload.accepted_qty
-    entry.rejected_qty = payload.rejected_qty
-    entry.wastage_kg = payload.wastage_kg
-    entry.rejection_reason = payload.rejection_reason or entry.rejection_reason
-    entry.remarks = payload.remarks or entry.remarks
-    entry.updated_by = _actor_name(user)
-
-    _log_audit(db, "ProdEntry", entry.id, "CORRECTION", user, old_values=old_vals, new_values=payload.model_dump(), reason=payload.reason)
+    old_vals = {
+        "entry_number": entry.entry_number,
+        "stage": entry.stage,
+        "coupler_size": entry.coupler_size,
+        "processed_qty": proc_qty,
+        "accepted_qty": acc_qty,
+        "rejected_qty": rej_qty,
+    }
+    _log_audit(db, "ProdEntry", entry.id, "DELETE", user, old_values=old_vals)
+    db.delete(entry)
     db.commit()
-    return {"ok": True}
+    return {"ok": True, "message": f"Entry {entry.entry_number} deleted and stock updated."}
 
 
 # ---------------------------------------------------------------------------

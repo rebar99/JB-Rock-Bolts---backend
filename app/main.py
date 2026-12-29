@@ -50,6 +50,7 @@ from app.routers import site_operation
 from app.routers import chaser_consumables
 from app.routers import gate_pass
 from app.routers import inventory_verify
+from app.routers import item_price_analysis
 
 logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
@@ -1827,6 +1828,7 @@ app.include_router(site_operation.router)
 app.include_router(chaser_consumables.router)
 app.include_router(gate_pass.router)
 app.include_router(inventory_verify.router)
+app.include_router(item_price_analysis.router)
 
 
 @app.get("/", tags=["Health"])
