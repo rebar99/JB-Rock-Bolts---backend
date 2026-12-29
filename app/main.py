@@ -48,6 +48,8 @@ from app.routers import micropile
 from app.routers import dcp_anchor
 from app.routers import site_operation
 from app.routers import chaser_consumables
+from app.routers import gate_pass
+from app.routers import inventory_verify
 
 logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
@@ -77,6 +79,38 @@ async def lifespan(app: FastAPI):
                         conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN extra_qtys_json TEXT NULL"))
                     except Exception:
                         pass
+            # Safely migrate gate_pass_approval_config signature & prepared_by columns
+            for col_name, col_def in [
+                ("prepared_by_1_user_id", "INT NULL"),
+                ("prepared_by_1_name", "VARCHAR(150) NULL"),
+                ("prepared_by_1_signature", "LONGTEXT NULL"),
+                ("prepared_by_2_user_id", "INT NULL"),
+                ("prepared_by_2_name", "VARCHAR(150) NULL"),
+                ("prepared_by_2_signature", "LONGTEXT NULL"),
+                ("store_manager_signature", "LONGTEXT NULL"),
+                ("authorized_signature", "LONGTEXT NULL"),
+            ]:
+                try:
+                    conn.execute(text(f"SELECT {col_name} FROM gate_pass_approval_config LIMIT 1"))
+                except Exception:
+                    try:
+                        conn.execute(text(f"ALTER TABLE gate_pass_approval_config ADD COLUMN {col_name} {col_def}"))
+                    except Exception:
+                        pass
+            # Ensure signature columns can store full base64 images (LONGTEXT on MySQL)
+            for tbl, col_name in [
+                ("gate_pass_approval_config", "prepared_by_1_signature"),
+                ("gate_pass_approval_config", "prepared_by_2_signature"),
+                ("gate_pass_approval_config", "store_manager_signature"),
+                ("gate_pass_approval_config", "authorized_signature"),
+                ("gate_passes", "prepared_by_signature"),
+                ("gate_passes", "store_manager_signature"),
+                ("gate_passes", "authorized_signature"),
+            ]:
+                try:
+                    conn.execute(text(f"ALTER TABLE {tbl} MODIFY COLUMN {col_name} LONGTEXT NULL"))
+                except Exception:
+                    pass
             # Safely migrate purchase_orders.client_id
             try:
                 conn.execute(text("SELECT client_id FROM purchase_orders LIMIT 1"))
@@ -1791,6 +1825,8 @@ app.include_router(micropile.router)
 app.include_router(dcp_anchor.router)
 app.include_router(site_operation.router)
 app.include_router(chaser_consumables.router)
+app.include_router(gate_pass.router)
+app.include_router(inventory_verify.router)
 
 
 @app.get("/", tags=["Health"])

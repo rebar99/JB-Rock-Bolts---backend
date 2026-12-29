@@ -153,6 +153,19 @@ def notify_user(user_id: int, title: str, message: str, *, order_id: int | None 
                 pass
 
 
+def notify_gate_pass_user(user_id: int, title: str, message: str, *, gate_pass_id: int | None = None) -> None:
+    """Send a private real-time Gate Pass approval notification over the user's SSE session(s)."""
+    if not _loop:
+        return
+    payload = json.dumps({"type": "GP_NOTIFICATION", "title": title, "message": message, "gate_pass_id": gate_pass_id})
+    for q, connected_user_id in list(_client_user_ids.items()):
+        if connected_user_id == user_id:
+            try:
+                _loop.call_soon_threadsafe(q.put_nowait, payload)
+            except Exception:
+                pass
+
+
 def broadcast(log_entry) -> None:
     """Push a serialised log entry only to SSE clients in the same workspace."""
     if not _loop or not _clients:

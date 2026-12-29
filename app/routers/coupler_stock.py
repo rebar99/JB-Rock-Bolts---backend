@@ -597,7 +597,11 @@ def update_coupler_stock_tx(
         raise HTTPException(status_code=404, detail="Transaction not found.")
 
     old_snapshot = _serialize_tx(tx)
-    _apply_tx_to_stock(db, tx, user, reverse=True)
+    old_sf_rec, old_sf_pend, old_ff_rec, old_ff_pend = _tx_deltas(
+        tx.tx_type, float(tx.quantity or 0), float(tx.issue_qty or 0), float(tx.final_qty or 0), float(tx.rejected_qty or 0)
+    )
+    old_sf_proc = float(tx.issue_qty or 0) if tx.tx_type == "PUNCHING_TRANSFER" else 0.0
+    old_ff_proc = float(tx.quantity or 0) if tx.tx_type == "DISPATCH" else 0.0
 
     if "tx_date" in payload and payload["tx_date"]:
         tx.tx_date = date.fromisoformat(str(payload["tx_date"]))
@@ -645,8 +649,51 @@ def update_coupler_stock_tx(
                 disp.vehicle_number = tx.vehicle_number
                 disp.remarks = tx.remarks
 
+    new_sf_rec, new_sf_pend, new_ff_rec, new_ff_pend = _tx_deltas(
+        tx.tx_type, float(tx.quantity or 0), float(tx.issue_qty or 0), float(tx.final_qty or 0), float(tx.rejected_qty or 0)
+    )
+    new_sf_proc = float(tx.issue_qty or 0) if tx.tx_type == "PUNCHING_TRANSFER" else 0.0
+    new_ff_proc = float(tx.quantity or 0) if tx.tx_type == "DISPATCH" else 0.0
+
+    sf_rec_diff = round(new_sf_rec - old_sf_rec, 4)
+    sf_proc_diff = round(new_sf_proc - old_sf_proc, 4)
+    sf_pend_diff = round(new_sf_pend - old_sf_pend, 4)
+    ff_rec_diff = round(new_ff_rec - old_ff_rec, 4)
+    ff_proc_diff = round(new_ff_proc - old_ff_proc, 4)
+    ff_pend_diff = round(new_ff_pend - old_ff_pend, 4)
+
+    # Apply net delta so editing/increasing an Opening Stock or CNC entry succeeds even if part of it was already issued.
+    if abs(sf_pend_diff) > 1e-6 or abs(sf_rec_diff) > 1e-6 or abs(sf_proc_diff) > 1e-6:
+        _adjust_stage(
+            db,
+            tx.product_size_id,
+            tx.coupler_size,
+            SEMI_STAGE,
+            user,
+            "OUT" if sf_pend_diff < 0 else "IN",
+            received_delta=sf_rec_diff,
+            processed_delta=sf_proc_diff,
+            pending_delta=sf_pend_diff,
+            ref_id=tx.id,
+            machine_id=tx.machine_id,
+            remarks=f"[{tx.tx_date.isoformat()}] UPDATE_{tx.tx_type}: {tx.remarks or ''}".strip(),
+        )
+    if abs(ff_pend_diff) > 1e-6 or abs(ff_rec_diff) > 1e-6 or abs(ff_proc_diff) > 1e-6:
+        _adjust_stage(
+            db,
+            tx.product_size_id,
+            tx.coupler_size,
+            FINAL_STAGE,
+            user,
+            "OUT" if ff_pend_diff < 0 else "IN",
+            received_delta=ff_rec_diff,
+            processed_delta=ff_proc_diff,
+            pending_delta=ff_pend_diff,
+            ref_id=tx.id,
+            remarks=f"[{tx.tx_date.isoformat()}] UPDATE_{tx.tx_type}: {tx.remarks or ''}".strip(),
+        )
+
     tx.updated_by = _actor(user)
-    _apply_tx_to_stock(db, tx, user, reverse=False)
     _audit(db, tx.id, "UPDATE_TX", user, old_v=old_snapshot, new_v=_serialize_tx(tx))
     db.commit()
     return _serialize_tx(tx)

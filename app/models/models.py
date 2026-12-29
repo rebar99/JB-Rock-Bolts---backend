@@ -2259,6 +2259,7 @@ class ProdStageStockLedger(Base):
 
 
 
+
 class ProdEntry(Base):
     __tablename__ = "prod_entries"
 
@@ -2425,6 +2426,7 @@ class ProdMachineDowntime(Base):
 
 
 
+
 class ProdMachineDailyActivity(Base):
     __tablename__ = "prod_machine_daily_activities"
 
@@ -2550,6 +2552,7 @@ class MPMachineMaintenance(Base):
 
 
 
+
 class MPShift(Base):
     __tablename__ = "mp_shifts"
 
@@ -2669,6 +2672,7 @@ class MPCuttingEntry(Base):
 
 
 
+
 class MPThreadingEntry(Base):
     __tablename__ = "mp_threading_entries"
 
@@ -2694,6 +2698,7 @@ class MPThreadingEntry(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 
@@ -2729,6 +2734,7 @@ class MPCNCEntry(Base):
 
 
 
+
 class MPPaintingEntry(Base):
     __tablename__ = "mp_painting_entries"
 
@@ -2754,6 +2760,7 @@ class MPPaintingEntry(Base):
 
 
 
+
 class MPDispatch(Base):
     __tablename__ = "mp_dispatches"
 
@@ -2772,6 +2779,7 @@ class MPDispatch(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 
@@ -2841,6 +2849,7 @@ class DCPMachineMaintenance(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 
@@ -2989,6 +2998,7 @@ class DCPStageEntry(Base):
 
 
 
+
 class ProdDispatch(Base):
     __tablename__ = "prod_dispatches"
 
@@ -3007,6 +3017,7 @@ class ProdDispatch(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
 
 
 class ProdCouplerStockTx(Base):
@@ -3054,4 +3065,140 @@ class DCPDispatch(Base):
     remarks = Column(Text, nullable=True)
     created_by = Column(String(150), nullable=True)
     created_at = Column(DateTime, server_default=func.now())
+
+
+# ---------------------------------------------------------------------------
+# GATE PASS MANAGEMENT (Store Purchase / Work Orders Workspace)
+# ---------------------------------------------------------------------------
+
+class GatePass(Base):
+    __tablename__ = "gate_passes"
+
+    id = Column(Integer, primary_key=True, index=True)
+    gate_pass_no = Column(String(80), nullable=False, unique=True, index=True)
+    gate_pass_date = Column(Date, nullable=False, index=True)
+    company_name = Column(String(250), nullable=False)
+    gate_pass_type = Column(String(30), nullable=False, index=True)  # Returnable | Non-Returnable
+
+    # Sending details
+    party_company_name = Column(String(250), nullable=True)
+    party_gstin = Column(String(30), nullable=True)
+    reason_for_sending = Column(Text, nullable=True)
+    purchase_ref_no = Column(String(120), nullable=True)
+    reference_date = Column(Date, nullable=True)
+    vehicle_no = Column(String(60), nullable=True)
+    contact_number = Column(String(60), nullable=True)
+    material_received_by = Column(String(150), nullable=True)
+    prepared_by_signature = Column(Text, nullable=True)  # Data URI (drawn/uploaded signature)
+
+    # Exit details
+    exit_through = Column(String(60), nullable=False, default="Hand Carry")
+    courier_company_name = Column(String(150), nullable=True)
+    awb_tracking_no = Column(String(120), nullable=True)
+    parcel_dispatch_date = Column(Date, nullable=True)
+
+    # Returnable workflow fields
+    expected_return_date = Column(Date, nullable=True, index=True)
+    return_within_days = Column(Integer, nullable=True)
+    return_remarks = Column(Text, nullable=True)
+    actual_return_date = Column(Date, nullable=True)
+
+    # Non-Returnable / Closing fields
+    dispatch_date = Column(Date, nullable=True)
+    dispatch_remarks = Column(Text, nullable=True)
+    closed_at = Column(DateTime, nullable=True)
+    closed_by = Column(String(150), nullable=True)
+
+    # Quantities & status
+    total_qty = Column(Float, nullable=False, default=0)
+    total_returned_qty = Column(Float, nullable=False, default=0)
+    pending_qty = Column(Float, nullable=False, default=0)
+    status = Column(String(40), nullable=False, default="Issued / Return Pending", index=True)
+    is_locked = Column(Boolean, nullable=False, default=False)
+
+    # Separate Approval Workflow (configured by Super Admin)
+    approval_status = Column(String(30), nullable=False, default="Pending", index=True)  # Pending | Approved | Rejected
+    store_manager_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    store_manager_name = Column(String(150), nullable=True)
+    store_manager_status = Column(String(30), nullable=False, default="Pending")  # Pending | Approved | Rejected
+    store_manager_approved_at = Column(DateTime, nullable=True)
+    store_manager_signature = Column(Text, nullable=True)
+
+    authorized_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    authorized_name = Column(String(150), nullable=True)
+    authorized_status = Column(String(30), nullable=False, default="Pending")  # Pending | Approved | Rejected
+    authorized_approved_at = Column(DateTime, nullable=True)
+    authorized_signature = Column(Text, nullable=True)
+
+    # Ownership & timestamps (IST managed in application layer)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_by_name = Column(String(150), nullable=True)
+    updated_by_name = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class GatePassItem(Base):
+    __tablename__ = "gate_pass_items"
+
+    id = Column(Integer, primary_key=True, index=True)
+    gate_pass_id = Column(Integer, ForeignKey("gate_passes.id", ondelete="CASCADE"), nullable=False, index=True)
+    s_no = Column(Integer, nullable=False, default=1)
+    material_description = Column(Text, nullable=False)
+    quantity = Column(Float, nullable=False, default=0)
+    unit = Column(String(40), nullable=False, default="Nos")
+    approx_value = Column(Float, nullable=False, default=0)
+    remarks = Column(Text, nullable=True)
+
+
+class GatePassReturn(Base):
+    __tablename__ = "gate_pass_returns"
+
+    id = Column(Integer, primary_key=True, index=True)
+    gate_pass_id = Column(Integer, ForeignKey("gate_passes.id", ondelete="CASCADE"), nullable=False, index=True)
+    return_date = Column(Date, nullable=False, index=True)
+    returned_qty = Column(Float, nullable=False, default=0)
+    pending_after_return = Column(Float, nullable=False, default=0)
+    material_received_by = Column(String(150), nullable=True)
+    remarks = Column(Text, nullable=True)
+    created_by_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    created_by_name = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+
+class GatePassApprovalConfig(Base):
+    __tablename__ = "gate_pass_approval_config"
+
+    id = Column(Integer, primary_key=True, index=True)
+    number_prefix = Column(String(30), nullable=False, default="GP")
+    next_sequence_override = Column(Integer, nullable=True)
+    prepared_by_1_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    prepared_by_1_name = Column(String(150), nullable=True)
+    prepared_by_1_signature = Column(Text, nullable=True)
+    prepared_by_2_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    prepared_by_2_name = Column(String(150), nullable=True)
+    prepared_by_2_signature = Column(Text, nullable=True)
+    store_manager_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    store_manager_name = Column(String(150), nullable=True)
+    store_manager_signature = Column(Text, nullable=True)
+    authorized_user_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    authorized_name = Column(String(150), nullable=True)
+    authorized_signature = Column(Text, nullable=True)
+    updated_by_name = Column(String(150), nullable=True)
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+
+class GatePassAuditLog(Base):
+    __tablename__ = "gate_pass_audit_logs"
+
+    id = Column(Integer, primary_key=True, index=True)
+    gate_pass_id = Column(Integer, ForeignKey("gate_passes.id", ondelete="CASCADE"), nullable=False, index=True)
+    action = Column(String(60), nullable=False)
+    summary = Column(Text, nullable=True)
+    old_values_json = Column(Text, nullable=True)
+    new_values_json = Column(Text, nullable=True)
+    reason = Column(Text, nullable=True)
+    performed_by = Column(String(150), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
 

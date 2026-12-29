@@ -100,6 +100,7 @@ def _load_daily_config(db: Session) -> dict:
             "item_stock_types": {},
             "daily_signatures": ["Stores Officer", "QC Engineer", "Factory Manager"],
             "daily_signature_images": {},
+            "daily_signature_mode": "signature",
             "updated_by": None,
             "updated_at": None,
         }
@@ -131,12 +132,15 @@ def _load_daily_config(db: Session) -> dict:
         for k, v in daily_sig_images.items()
         if str(k).strip() and str(v).strip()
     }
+    raw_sig_mode = str(parsed.get("daily_signature_mode") or "").strip().lower() if isinstance(parsed, dict) else ""
+    daily_signature_mode = "name_only" if raw_sig_mode == "name_only" else "signature"
     return {
         "selected_groups": selected,
         "item_levels": item_levels,
         "item_stock_types": item_stock_types,
         "daily_signatures": [str(s).strip() for s in daily_signatures if str(s).strip()],
         "daily_signature_images": cleaned_sig_images,
+        "daily_signature_mode": daily_signature_mode,
         "updated_by": row[1],
         "updated_at": row[2],
     }
@@ -160,6 +164,7 @@ class DailyWiseConfigPayload(BaseModel):
     item_levels: Optional[dict[str, dict]] = None
     item_stock_types: Optional[dict[str, str]] = None
     daily_signatures: Optional[list[str]] = None
+    daily_signature_mode: Optional[str] = None
 
 
 def _build_daily_signatories_for_report(db: Session, cfg: dict) -> list[dict]:
@@ -169,6 +174,7 @@ def _build_daily_signatories_for_report(db: Session, cfg: dict) -> list[dict]:
     if not selected_desigs:
         return []
     daily_images = cfg.get("daily_signature_images") or {}
+    sig_mode = "name_only" if str(cfg.get("daily_signature_mode") or "").strip().lower() == "name_only" else "signature"
     ensure_default_signatories(db)
     db_sigs = (
         db.query(StoreReportSignatory)
@@ -182,12 +188,14 @@ def _build_daily_signatories_for_report(db: Session, cfg: dict) -> list[dict]:
         if not d_clean:
             continue
         matched = by_desig.get(d_clean.lower())
-        sig_url = daily_images.get(d_clean.lower()) or (matched.signature_url if matched else None)
+        raw_sig_url = daily_images.get(d_clean.lower()) or (matched.signature_url if matched else None)
+        sig_url = None if sig_mode == "name_only" else raw_sig_url
         result.append(
             {
                 "id": matched.id if matched else -idx,
                 "designation": d_clean,
                 "employee_name": matched.employee_name if matched else "",
+                "display_mode": sig_mode,
                 "is_verified": bool(sig_url),
                 "signature_url": sig_url,
                 "signature_data_uri": signature_to_data_uri(sig_url) if sig_url else None,
@@ -572,6 +580,7 @@ def _save_daily_config_row(
     daily_signatures: list[str],
     daily_signature_images: dict[str, str],
     item_stock_types: Optional[dict[str, str]] = None,
+    daily_signature_mode: str = "signature",
 ) -> tuple[str, str]:
     now_iso = datetime.utcnow().isoformat()
     updater = getattr(user, "name", None) or getattr(user, "email", None) or "Admin"
@@ -581,6 +590,7 @@ def _save_daily_config_row(
         "item_stock_types": item_stock_types or {},
         "daily_signatures": daily_signatures,
         "daily_signature_images": daily_signature_images,
+        "daily_signature_mode": "name_only" if str(daily_signature_mode or "").strip().lower() == "name_only" else "signature",
     })
     existing = db.execute(text("SELECT id FROM store_daily_report_config WHERE id = 1")).fetchone()
     if existing:
@@ -679,9 +689,23 @@ def update_daily_wise_config(
         if cleaned_sigs is None:
             cleaned_sigs = ["Stores Officer", "QC Engineer", "Factory Manager"]
 
+    if payload.daily_signature_mode is not None:
+        if not getattr(user, "is_super_admin", False):
+            raise HTTPException(status_code=403, detail="Only Super Admin can configure Daily Wise Report signature mode.")
+        daily_signature_mode = "name_only" if str(payload.daily_signature_mode or "").strip().lower() == "name_only" else "signature"
+    else:
+        daily_signature_mode = current_cfg.get("daily_signature_mode") or "signature"
+
     daily_signature_images = current_cfg.get("daily_signature_images") or {}
     updater, now_iso = _save_daily_config_row(
-        db, user, cleaned_groups, cleaned_levels, cleaned_sigs, daily_signature_images, cleaned_stock_types
+        db,
+        user,
+        cleaned_groups,
+        cleaned_levels,
+        cleaned_sigs,
+        daily_signature_images,
+        cleaned_stock_types,
+        daily_signature_mode,
     )
     return {
         "selected_groups": cleaned_groups,
@@ -689,6 +713,7 @@ def update_daily_wise_config(
         "item_stock_types": cleaned_stock_types,
         "daily_signatures": cleaned_sigs,
         "daily_signature_images": daily_signature_images,
+        "daily_signature_mode": daily_signature_mode,
         "updated_by": updater,
         "updated_at": now_iso,
     }
@@ -722,6 +747,7 @@ async def upload_daily_wise_signature(
         current_cfg.get("daily_signatures") if current_cfg.get("daily_signatures") is not None else ["Stores Officer", "QC Engineer", "Factory Manager"],
         daily_signature_images,
         current_cfg.get("item_stock_types") or {},
+        current_cfg.get("daily_signature_mode") or "signature",
     )
     return {
         "designation": d_clean,
@@ -754,6 +780,7 @@ def delete_daily_wise_signature(
         current_cfg.get("daily_signatures") if current_cfg.get("daily_signatures") is not None else ["Stores Officer", "QC Engineer", "Factory Manager"],
         daily_signature_images,
         current_cfg.get("item_stock_types") or {},
+        current_cfg.get("daily_signature_mode") or "signature",
     )
     return {"designation": designation.strip(), "removed": True}
 
@@ -1059,7 +1086,7 @@ def export_group_wise_stock_excel(
             "Closing Quantity",
             "Min Level",
             "Max Level",
-            "Qty to Buy",
+            "Reorder Qty",
             "Rate",
             "Closing Stock Amount",
             "Location",
