@@ -2018,6 +2018,12 @@ def list_entries(
     if product_size_id:
         q = q.filter(ProdEntry.product_size_id == product_size_id)
     rows = q.order_by(ProdEntry.production_date.desc(), ProdEntry.id.desc()).limit(300).all()
+    machine_ids = {e.machine_id for e in rows if e.machine_id}
+    machine_code_map = (
+        {m.id: m.machine_code or "" for m in db.query(ProdMachine.id, ProdMachine.machine_code).filter(ProdMachine.id.in_(machine_ids)).all()}
+        if machine_ids
+        else {}
+    )
     return [
         {
             "id": e.id,
@@ -2028,6 +2034,7 @@ def list_entries(
             "shift_name": e.shift_name,
             "machine_id": e.machine_id,
             "machine_name": e.machine_name,
+            "machine_code": machine_code_map.get(e.machine_id, ""),
             "plan_id": e.plan_id,
             "production_type": e.production_type,
             "po_number": e.po_number,
