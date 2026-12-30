@@ -28,6 +28,53 @@ def list_logs(limit: int = 100, workspace: Optional[str] = None, user_name: Opti
                 q = q.filter(SystemLog.workspace.in_(["HR", "HR - Head Office", "HR - Site"]))
             elif ws in ("HR - Head Office", "HR - Site"):
                 q = q.filter(SystemLog.workspace.in_([ws, "HR"]))
+            elif ws == "Production":
+                # Auto-backfill existing ProdAuditLog entries once if Production has no SystemLog rows yet
+                has_prod_logs = db.query(SystemLog.id).filter(SystemLog.workspace == "Production").first()
+                if not has_prod_logs:
+                    import json as _json
+                    from app.models.models import ProdAuditLog
+                    from app.routers.production import _format_prod_log, _PROD_ENTITY_LABELS
+                    audit_rows = (
+                        db.query(ProdAuditLog)
+                        .order_by(ProdAuditLog.id.desc())
+                        .limit(100)
+                        .all()
+                    )
+                    if audit_rows:
+                        for row in reversed(audit_rows):
+                            nv = None
+                            if row.new_values_json:
+                                try:
+                                    nv = _json.loads(row.new_values_json)
+                                except Exception:
+                                    nv = None
+                            nice_action, details = _format_prod_log(
+                                row.entity_type,
+                                row.entity_id,
+                                row.action,
+                                row.performed_by or "System",
+                                new_values=nv,
+                                reason=row.reason,
+                            )
+                            entity_name = None
+                            if isinstance(nv, dict):
+                                entity_name = nv.get("machine_name") or nv.get("size_label") or nv.get("shift_name") or nv.get("batch_no") or nv.get("name")
+                            db.add(
+                                SystemLog(
+                                    action=nice_action,
+                                    entity_type=row.entity_type,
+                                    entity_id=row.entity_id,
+                                    entity_name=str(entity_name)[:300] if entity_name else _PROD_ENTITY_LABELS.get(row.entity_type, row.entity_type),
+                                    details=details,
+                                    user=row.performed_by or "System",
+                                    workspace="Production",
+                                    status="Success",
+                                    created_at=row.performed_at,
+                                )
+                            )
+                        db.commit()
+                q = q.filter(SystemLog.workspace == "Production")
             else:
                 q = q.filter(SystemLog.workspace == ws)
         if user_name:

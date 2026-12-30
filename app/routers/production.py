@@ -1,12 +1,14 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import json
+from types import SimpleNamespace
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import event, func
 from sqlalchemy.orm import Session
 
+from app import notifications
 from app.database import get_db
 from app.models.models import (
     HREmployee,
@@ -33,6 +35,7 @@ from app.models.models import (
     ProdUserPermission,
     PurchaseOrder,
     StorePurchaseItem,
+    SystemLog,
     User,
 )
 from app.utils.auth import application_role, get_current_user, require_super_admin
@@ -81,6 +84,64 @@ def _actor_name(user: User) -> str:
     return getattr(user, "name", None) or getattr(user, "email", None) or f"User#{user.id}"
 
 
+_PROD_ENTITY_LABELS = {
+    "ProdSetting": "Settings",
+    "ProdProductSize": "Product Size",
+    "ProdMachine": "Machine",
+    "ProdMachineDowntime": "Machine Downtime",
+    "ProdMachineDailyActivity": "Machine Activity",
+    "ProdShift": "Shift",
+    "ProdEmployeeAssignment": "Employee Assignment",
+    "ProdPlan": "Production Plan",
+    "ProdRawMaterialBatch": "Raw Material Batch",
+    "ProdRawMaterialIssue": "Raw Material Issue",
+    "ProdEntry": "Production Entry",
+    "ProdQualityInspection": "Quality Inspection",
+    "ProdRejection": "Rejection / Rework",
+    "ProdPacking": "Packing",
+    "ProdDispatch": "Dispatch",
+    "ProdStageStock": "Stage / FG Stock",
+}
+
+
+def _format_prod_log(entity_type: str, entity_id: Optional[int], action: str, actor: str, new_values: Optional[dict] = None, reason: Optional[str] = None) -> tuple[str, str]:
+    label = _PROD_ENTITY_LABELS.get(entity_type, entity_type.replace("Prod", ""))
+    act_nice = action.replace("_", " ").title()
+    nice_action = f"{label} {act_nice}"
+    parts = [f"{nice_action} by {actor}."]
+    if entity_id is not None:
+        parts.append(f"Ref #{entity_id}.")
+    if reason:
+        parts.append(f"Reason: {reason}")
+    elif isinstance(new_values, dict):
+        preview = []
+        for k in ("machine_name", "size_label", "shift_name", "product_name", "batch_no", "challan_no", "invoice_no", "status", "quantity", "qty", "qty_pcs", "output_qty", "operator_name"):
+            if new_values.get(k) not in (None, ""):
+                preview.append(f"{k.replace('_', ' ')}: {new_values[k]}")
+            if len(preview) >= 3:
+                break
+        if preview:
+            parts.append(" | ".join(preview))
+    return nice_action[:200], " ".join(parts)
+
+
+@event.listens_for(Session, "after_commit")
+def _broadcast_prod_system_logs(session: Session) -> None:
+    pending = session.info.pop("_prod_sys_logs", None)
+    if not pending:
+        return
+    for entry in pending:
+        try:
+            notifications.broadcast(entry)
+        except Exception:
+            pass
+
+
+@event.listens_for(Session, "after_rollback")
+def _clear_prod_system_logs(session: Session) -> None:
+    session.info.pop("_prod_sys_logs", None)
+
+
 def _log_audit(
     db: Session,
     entity_type: str,
@@ -91,6 +152,7 @@ def _log_audit(
     new_values: Optional[dict] = None,
     reason: Optional[str] = None,
 ) -> None:
+    actor = _actor_name(user)
     db.add(
         ProdAuditLog(
             entity_type=entity_type,
@@ -99,9 +161,43 @@ def _log_audit(
             old_values_json=json.dumps(old_values, default=str) if old_values is not None else None,
             new_values_json=json.dumps(new_values, default=str) if new_values is not None else None,
             reason=reason,
-            performed_by=_actor_name(user),
+            performed_by=actor,
         )
     )
+    try:
+        nice_action, details = _format_prod_log(entity_type, entity_id, action, actor, new_values=new_values, reason=reason)
+        entity_name = None
+        if isinstance(new_values, dict):
+            entity_name = new_values.get("machine_name") or new_values.get("size_label") or new_values.get("shift_name") or new_values.get("batch_no") or new_values.get("name")
+        sys_log = SystemLog(
+            action=nice_action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            entity_name=str(entity_name)[:300] if entity_name else _PROD_ENTITY_LABELS.get(entity_type, entity_type),
+            details=details,
+            user=actor,
+            workspace="Production",
+            status="Success",
+        )
+        db.add(sys_log)
+        db.flush()
+        db.info.setdefault("_prod_sys_logs", []).append(
+            SimpleNamespace(
+                id=sys_log.id,
+                action=sys_log.action,
+                entity_type=sys_log.entity_type,
+                entity_id=sys_log.entity_id,
+                entity_name=sys_log.entity_name,
+                details=sys_log.details,
+                changed_fields=sys_log.changed_fields,
+                status=sys_log.status,
+                user=sys_log.user,
+                workspace="Production",
+                created_at=sys_log.created_at or datetime.now(timezone.utc),
+            )
+        )
+    except Exception:
+        pass
 
 
 def _ensure_defaults(db: Session) -> None:
