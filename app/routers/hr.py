@@ -3168,8 +3168,8 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
 
     # PF Deduction Logic:
     # - Applied ONLY if PF details exist AND PF Applicable = Yes
-    # - If monthly Basic Salary > ₹25,000 → Fixed ₹3,000
-    # - If monthly Basic Salary ≤ ₹25,000 → 12% of payable Basic Salary
+    # - If monthly Basic Salary > ₹25,000 → ₹3,000 pro-rated by paid days (attendance_ratio)
+    # - If monthly Basic Salary ≤ ₹25,000 → 12% of payable Basic Salary (already pro-rated)
     # - If PF Applicable = No or PF details unavailable → ₹0
     if not pf_applicable:
         pf_deduction = 0
@@ -3177,7 +3177,7 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
         pf_deduction = int(round(float(overrides["pf_deduction"])))
     else:
         if monthly_basic > 25000:
-            pf_deduction = 3000
+            pf_deduction = int(round(3000 * attendance_ratio))
         else:
             pf_deduction = int(round(payable_basic * 12 / 100))
 
