@@ -1986,6 +1986,94 @@ class HRLeaveTransaction(Base):
     employee = relationship("HREmployee")
 
 
+# ---------------------------------------------------------------------------
+# PF & ESI Management Module (Separate tables linked to hr_employees.id)
+# ---------------------------------------------------------------------------
+
+class HRPFDetail(Base):
+    """Separate PF registration & applicability details per employee."""
+    __tablename__ = "hr_pf_details"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(
+        Integer,
+        ForeignKey("hr_employees.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    uan_number = Column(String(30), nullable=False, index=True)
+    employee_name = Column(String(150), nullable=False)
+    employee_code = Column(String(20), nullable=True)
+    date_of_birth = Column(Date, nullable=True)
+    aadhaar_number = Column(String(12), nullable=True)
+    gender = Column(String(20), nullable=True)
+    father_or_husband_name = Column(String(150), nullable=True)
+    mobile = Column(String(15), nullable=True)
+    date_of_joining = Column(Date, nullable=True)
+    pf_applicable = Column(Boolean, nullable=False, default=True)
+    created_by = Column(String(100), nullable=True)
+    updated_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    employee = relationship("HREmployee")
+
+
+class HRESIDetail(Base):
+    """Separate ESI registration & applicability details per employee."""
+    __tablename__ = "hr_esi_details"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(
+        Integer,
+        ForeignKey("hr_employees.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    ip_number = Column(String(30), nullable=False, index=True)
+    uan_number = Column(String(30), nullable=True, index=True)
+    employee_name = Column(String(150), nullable=False)
+    employee_code = Column(String(20), nullable=True)
+    date_of_birth = Column(Date, nullable=True)
+    aadhaar_number = Column(String(12), nullable=True)
+    gender = Column(String(20), nullable=True)
+    father_or_husband_name = Column(String(150), nullable=True)
+    mobile = Column(String(15), nullable=True)
+    date_of_joining = Column(Date, nullable=True)
+    esi_applicable = Column(Boolean, nullable=False, default=True)
+    family_nominee_details = Column(Text, nullable=True)
+    created_by = Column(String(100), nullable=True)
+    updated_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+    updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
+
+    employee = relationship("HREmployee")
+
+
+# ---------------------------------------------------------------------------
+# Employee Birthday Display Settings (Super Admin)
+# ---------------------------------------------------------------------------
+
+class HRBirthdayDisplaySetting(Base):
+    """Super Admin selection of employees whose birthdays are highlighted on HR Dashboard."""
+    __tablename__ = "hr_birthday_display_settings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(
+        Integer,
+        ForeignKey("hr_employees.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    selected_by = Column(String(100), nullable=True)
+    created_at = Column(DateTime, server_default=func.now())
+
+    employee = relationship("HREmployee")
+
+
 class StoreReportSignatory(Base):
     """Super Admin configured signatories for Store Group Wise Stock Report."""
     __tablename__ = "store_report_signatories"

@@ -18,12 +18,15 @@ from app.models.models import (
     HRAttendance,
     HRAttendanceClose,
     HRAttendanceTrackedEmployee,
+    HRBirthdayDisplaySetting,
     HREmployee,
     HREmployeeCategory,
     HREmployeeLeaveAccount,
+    HRESIDetail,
     HRGroup,
     HRLeaveTransaction,
     HRLocation,
+    HRPFDetail,
     HRSalary,
     HRSalaryAudit,
     HRSalaryConfig,
@@ -590,6 +593,20 @@ def hr_dashboard(
     total_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department.in_(allowed_depts)).scalar() or 0
     active_emp = db.query(func.count(HREmployee.id)).filter(HREmployee.hr_department.in_(allowed_depts), HREmployee.is_active == True).scalar() or 0
 
+    pf_count = db.query(func.count(HRPFDetail.id)).join(
+        HREmployee, HRPFDetail.employee_id == HREmployee.id
+    ).filter(HREmployee.hr_department.in_(allowed_depts)).scalar() or 0
+    pf_applicable_count = db.query(func.count(HRPFDetail.id)).join(
+        HREmployee, HRPFDetail.employee_id == HREmployee.id
+    ).filter(HREmployee.hr_department.in_(allowed_depts), HRPFDetail.pf_applicable == True).scalar() or 0
+
+    esi_count = db.query(func.count(HRESIDetail.id)).join(
+        HREmployee, HRESIDetail.employee_id == HREmployee.id
+    ).filter(HREmployee.hr_department.in_(allowed_depts)).scalar() or 0
+    esi_applicable_count = db.query(func.count(HRESIDetail.id)).join(
+        HREmployee, HRESIDetail.employee_id == HREmployee.id
+    ).filter(HREmployee.hr_department.in_(allowed_depts), HRESIDetail.esi_applicable == True).scalar() or 0
+
     PRESENT_STATUSES = ["P", "TR", "WO", "HOL", "CL"]
     LEAVE_STATUSES = ["A", "H", "HD", "HP", "L", "PL", "CCL", "UL"]
 
@@ -801,6 +818,28 @@ def hr_dashboard(
     non_sunday_holidays = len([d for d in hol_dates if d.weekday() != 6])
     expected_working_days = max(0, days_in_sel_month - sundays_in_month - non_sunday_holidays)
 
+    # Today's Birthdays (strictly filtered to Super Admin selected employees)
+    bday_rows = (
+        db.query(HREmployee)
+        .join(HRBirthdayDisplaySetting, HRBirthdayDisplaySetting.employee_id == HREmployee.id)
+        .filter(HREmployee.date_of_birth != None)
+        .order_by(HREmployee.name.asc())
+        .all()
+    )
+    today_birthdays = [
+        {
+            "employee_id": e.id,
+            "name": e.name,
+            "employee_code": e.employee_code or "",
+            "designation": e.designation or "",
+            "date_of_birth": e.date_of_birth.isoformat(),
+            "birthday_label": f"{e.date_of_birth.day} {MONTH_NAMES[e.date_of_birth.month]}",
+            "profile_image_url": e.profile_image_url,
+        }
+        for e in bday_rows
+        if e.date_of_birth.month == today.month and e.date_of_birth.day == today.day
+    ]
+
     return {
         "selected_period": {
             "day": sel_day,
@@ -819,6 +858,10 @@ def hr_dashboard(
         },
         "total_employees": total_emp,
         "active_employees": active_emp,
+        "pf_count": pf_count,
+        "pf_applicable_count": pf_applicable_count,
+        "esi_count": esi_count,
+        "esi_applicable_count": esi_applicable_count,
         "present_today": present_today,
         "on_leave_today": leave_today,
         "employees_present_in_month": employees_present_in_month,
@@ -835,6 +878,7 @@ def hr_dashboard(
         "salaries_count": len(month_salaries),
         "salaries": salaries_list,
         "monthly_history": history_records,
+        "today_birthdays": today_birthdays,
     }
 
 
@@ -1384,12 +1428,13 @@ def update_employee(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
-    emp = _get_dept_employee(db, emp_id, dept)
+    emp = _get_dept_employee(db, emp_id, dept, current_user)
+    emp_dept = emp.hr_department or "head_office"
     data = payload.model_dump(exclude_unset=True)
     if "employee_code" in data and data["employee_code"]:
         req_code = data["employee_code"].strip().upper()
         if req_code != emp.employee_code:
-            existing = db.query(HREmployee).filter(HREmployee.employee_code == req_code, HREmployee.hr_department == dept, HREmployee.id != emp.id).first()
+            existing = db.query(HREmployee).filter(HREmployee.employee_code == req_code, HREmployee.hr_department == emp_dept, HREmployee.id != emp.id).first()
             if existing:
                 raise HTTPException(400, f"Employee code '{req_code}' already exists. Please choose a unique code.")
             data["employee_code"] = req_code
@@ -3112,12 +3157,23 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
     # Total Earnings = Gross + OT + TA
     total_earnings = int(round(gross_salary + overtime + travel_allowance_amount))
 
-    # 3. Deductions:
-    # PF = 12% of Payable Basic Salary (or configured pf_percentage)
+    # 3. Deductions (PF & ESI checked independently against dedicated tables):
+    pf_rec = db.query(HRPFDetail).filter(HRPFDetail.employee_id == emp.id).first()
+    has_pf_record = pf_rec is not None and bool((pf_rec.uan_number or "").strip())
+    pf_applicable = bool(has_pf_record and pf_rec.pf_applicable)
+
+    esi_rec = db.query(HRESIDetail).filter(HRESIDetail.employee_id == emp.id).first()
+    has_esi_record = esi_rec is not None and bool((esi_rec.ip_number or "").strip())
+    esi_applicable = bool(has_esi_record and esi_rec.esi_applicable)
+
     # PF Deduction Logic:
+    # - Applied ONLY if PF details exist AND PF Applicable = Yes
     # - If monthly Basic Salary > ₹25,000 → Fixed ₹3,000
     # - If monthly Basic Salary ≤ ₹25,000 → 12% of payable Basic Salary
-    if overrides.get("pf_deduction") is not None:
+    # - If PF Applicable = No or PF details unavailable → ₹0
+    if not pf_applicable:
+        pf_deduction = 0
+    elif overrides.get("pf_deduction") is not None:
         pf_deduction = int(round(float(overrides["pf_deduction"])))
     else:
         if monthly_basic > 25000:
@@ -3125,8 +3181,13 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
         else:
             pf_deduction = int(round(payable_basic * 12 / 100))
 
-    # ESI = 0.75% of Gross Earned Salary (always applied)
-    if overrides.get("esi_deduction") is not None:
+    # ESI Deduction Logic:
+    # - Applied ONLY if ESI details exist AND ESI Applicable = Yes
+    # - 0.75% of Gross Earned Salary
+    # - If ESI Applicable = No or ESI details unavailable → ₹0
+    if not esi_applicable:
+        esi_deduction = 0
+    elif overrides.get("esi_deduction") is not None:
         esi_deduction = int(round(float(overrides["esi_deduction"])))
     else:
         esi_deduction = int(round(gross_salary * 0.75 / 100))
@@ -3193,6 +3254,10 @@ def _calculate_salary(emp: HREmployee, month: int, year: int, cfg: dict, db: Ses
         "other_deductions": other,
         "pf_deduction": pf_deduction,
         "esi_deduction": esi_deduction,
+        "has_pf_record": has_pf_record,
+        "pf_applicable": pf_applicable,
+        "has_esi_record": has_esi_record,
+        "esi_applicable": esi_applicable,
         "tds_deduction": tds_deduction,
         "total_deductions": total_deductions,
         "net_salary": net,
@@ -5506,3 +5571,809 @@ def export_attendance_report(
         ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 4, 10), 30)
 
     return make_excel_response(wb, f"Attendance_Report_{period_label}.xlsx")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# PF & ESI Management Module (Separate tables linked to hr_employees.id)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _clean_aadhaar(val: Optional[str]) -> Optional[str]:
+    if not val:
+        return None
+    digits = re.sub(r"\D", "", str(val))
+    if not digits:
+        return None
+    if len(digits) != 12:
+        raise HTTPException(400, "Aadhaar Card Number must be exactly 12 digits.")
+    return digits
+
+
+def _is_hr_admin_user(user: User, db: Session) -> bool:
+    return bool(
+        getattr(user, "is_super_admin", False)
+        or application_role(user, db, "hr") == "admin"
+    )
+
+
+def _pf_to_dict(rec: HRPFDetail, detail: bool = False, include_full_aadhaar: bool = False) -> dict:
+    emp = rec.employee
+    raw_aadhaar = rec.aadhaar_number or (emp.aadhaar_number if emp else None)
+    aadhaar_out = raw_aadhaar if (detail and include_full_aadhaar) else _mask_aadhaar(raw_aadhaar)
+    return {
+        "id": rec.id,
+        "employee_id": rec.employee_id,
+        "uan_number": rec.uan_number,
+        "employee_name": rec.employee_name or (emp.name if emp else ""),
+        "employee_code": rec.employee_code or (emp.employee_code if emp else ""),
+        "date_of_birth": rec.date_of_birth.isoformat() if rec.date_of_birth else None,
+        "aadhaar_number": aadhaar_out,
+        "aadhaar_masked": _mask_aadhaar(raw_aadhaar),
+        "gender": rec.gender,
+        "father_or_husband_name": rec.father_or_husband_name,
+        "mobile": rec.mobile,
+        "date_of_joining": rec.date_of_joining.isoformat() if rec.date_of_joining else None,
+        "pf_applicable": bool(rec.pf_applicable),
+        "created_by": rec.created_by,
+        "updated_by": rec.updated_by,
+        "created_at": rec.created_at.isoformat() if rec.created_at else None,
+        "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+    }
+
+
+def _esi_to_dict(rec: HRESIDetail, detail: bool = False, include_full_aadhaar: bool = False) -> dict:
+    emp = rec.employee
+    raw_aadhaar = rec.aadhaar_number or (emp.aadhaar_number if emp else None)
+    aadhaar_out = raw_aadhaar if (detail and include_full_aadhaar) else _mask_aadhaar(raw_aadhaar)
+    return {
+        "id": rec.id,
+        "employee_id": rec.employee_id,
+        "ip_number": rec.ip_number,
+        "uan_number": rec.uan_number,
+        "employee_name": rec.employee_name or (emp.name if emp else ""),
+        "employee_code": rec.employee_code or (emp.employee_code if emp else ""),
+        "date_of_birth": rec.date_of_birth.isoformat() if rec.date_of_birth else None,
+        "aadhaar_number": aadhaar_out,
+        "aadhaar_masked": _mask_aadhaar(raw_aadhaar),
+        "gender": rec.gender,
+        "father_or_husband_name": rec.father_or_husband_name,
+        "mobile": rec.mobile,
+        "date_of_joining": rec.date_of_joining.isoformat() if rec.date_of_joining else None,
+        "esi_applicable": bool(rec.esi_applicable),
+        "family_nominee_details": rec.family_nominee_details,
+        "created_by": rec.created_by,
+        "updated_by": rec.updated_by,
+        "created_at": rec.created_at.isoformat() if rec.created_at else None,
+        "updated_at": rec.updated_at.isoformat() if rec.updated_at else None,
+    }
+
+
+class PFDetailCreate(BaseModel):
+    employee_id: int
+    uan_number: str
+    employee_name: Optional[str] = None
+    employee_code: Optional[str] = None
+    date_of_birth: Optional[date] = None
+    aadhaar_number: Optional[str] = None
+    gender: Optional[str] = None
+    father_or_husband_name: Optional[str] = None
+    mobile: Optional[str] = None
+    date_of_joining: Optional[date] = None
+    pf_applicable: bool = True
+
+
+class PFDetailUpdate(BaseModel):
+    uan_number: Optional[str] = None
+    employee_name: Optional[str] = None
+    employee_code: Optional[str] = None
+    date_of_birth: Optional[date] = None
+    aadhaar_number: Optional[str] = None
+    gender: Optional[str] = None
+    father_or_husband_name: Optional[str] = None
+    mobile: Optional[str] = None
+    date_of_joining: Optional[date] = None
+    pf_applicable: Optional[bool] = None
+
+
+class ESIDetailCreate(BaseModel):
+    employee_id: int
+    ip_number: str
+    uan_number: Optional[str] = None
+    employee_name: Optional[str] = None
+    employee_code: Optional[str] = None
+    date_of_birth: Optional[date] = None
+    aadhaar_number: Optional[str] = None
+    gender: Optional[str] = None
+    father_or_husband_name: Optional[str] = None
+    mobile: Optional[str] = None
+    date_of_joining: Optional[date] = None
+    esi_applicable: bool = True
+    family_nominee_details: Optional[str] = None
+
+
+class ESIDetailUpdate(BaseModel):
+    ip_number: Optional[str] = None
+    uan_number: Optional[str] = None
+    employee_name: Optional[str] = None
+    employee_code: Optional[str] = None
+    date_of_birth: Optional[date] = None
+    aadhaar_number: Optional[str] = None
+    gender: Optional[str] = None
+    father_or_husband_name: Optional[str] = None
+    mobile: Optional[str] = None
+    date_of_joining: Optional[date] = None
+    esi_applicable: Optional[bool] = None
+    family_nominee_details: Optional[str] = None
+
+
+def _pf_esi_allowed_depts(db: Session, current_user: User, dept: str) -> list[str]:
+    if dept == "all":
+        depts = user_hr_allowed_depts(current_user, db)[1]
+        if depts:
+            return depts
+    else:
+        return [dept]
+    return [
+        c.code
+        for c in db.query(HREmployeeCategory)
+        .filter(HREmployeeCategory.is_active == True)
+        .all()
+    ] or ["head_office", "site"]
+
+
+@router.get("/pf-esi/employees")
+def list_pf_esi_employees(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    """Employee list for PF/ESI dropdown auto-fill (includes PF/ESI existence flags)."""
+    target_depts = _pf_esi_allowed_depts(db, current_user, dept)
+    is_admin = _is_hr_admin_user(current_user, db)
+    emps = (
+        db.query(HREmployee)
+        .filter(HREmployee.hr_department.in_(target_depts))
+        .order_by(HREmployee.name.asc())
+        .all()
+    )
+    pf_ids = {r[0] for r in db.query(HRPFDetail.employee_id).all()}
+    esi_ids = {r[0] for r in db.query(HRESIDetail.employee_id).all()}
+    return [
+        {
+            "id": e.id,
+            "name": e.name,
+            "employee_code": e.employee_code,
+            "date_of_birth": e.date_of_birth.isoformat() if e.date_of_birth else None,
+            "aadhaar_number": e.aadhaar_number if is_admin else _mask_aadhaar(e.aadhaar_number),
+            "aadhaar_masked": _mask_aadhaar(e.aadhaar_number),
+            "gender": e.gender or "",
+            "father_name": e.father_name or "",
+            "mobile": e.mobile or "",
+            "date_of_joining": e.date_of_joining.isoformat() if e.date_of_joining else None,
+            "is_active": bool(e.is_active),
+            "has_pf": e.id in pf_ids,
+            "has_esi": e.id in esi_ids,
+        }
+        for e in emps
+    ]
+
+
+# ─── PF Details Endpoints ────────────────────────────────────────────────────
+
+@router.get("/pf-details")
+def list_pf_details(
+    search: Optional[str] = Query(None),
+    applicable: Optional[str] = Query(None),  # "all" | "yes" | "no"
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    target_depts = _pf_esi_allowed_depts(db, current_user, dept)
+    q = (
+        db.query(HRPFDetail)
+        .join(HREmployee, HRPFDetail.employee_id == HREmployee.id)
+        .filter(HREmployee.hr_department.in_(target_depts))
+    )
+    if applicable in ("yes", "true", "1"):
+        q = q.filter(HRPFDetail.pf_applicable == True)
+    elif applicable in ("no", "false", "0"):
+        q = q.filter(HRPFDetail.pf_applicable == False)
+    if search and search.strip():
+        s = f"%{search.strip()}%"
+        q = q.filter(
+            (HRPFDetail.uan_number.ilike(s))
+            | (HRPFDetail.employee_name.ilike(s))
+            | (HRPFDetail.employee_code.ilike(s))
+            | (HRPFDetail.mobile.ilike(s))
+        )
+    rows = q.order_by(HRPFDetail.employee_name.asc()).all()
+    items = [_pf_to_dict(r, detail=False, include_full_aadhaar=False) for r in rows]
+    return {
+        "items": items,
+        "total": len(items),
+        "applicable_count": sum(1 for r in rows if r.pf_applicable),
+        "not_applicable_count": sum(1 for r in rows if not r.pf_applicable),
+    }
+
+
+@router.get("/pf-details/export")
+def export_pf_details(
+    search: Optional[str] = Query(None),
+    applicable: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    import openpyxl
+
+    target_depts = _pf_esi_allowed_depts(db, current_user, dept)
+    q = (
+        db.query(HRPFDetail)
+        .join(HREmployee, HRPFDetail.employee_id == HREmployee.id)
+        .filter(HREmployee.hr_department.in_(target_depts))
+    )
+    if applicable in ("yes", "true", "1"):
+        q = q.filter(HRPFDetail.pf_applicable == True)
+    elif applicable in ("no", "false", "0"):
+        q = q.filter(HRPFDetail.pf_applicable == False)
+    if search and search.strip():
+        s = f"%{search.strip()}%"
+        q = q.filter(
+            (HRPFDetail.uan_number.ilike(s))
+            | (HRPFDetail.employee_name.ilike(s))
+            | (HRPFDetail.employee_code.ilike(s))
+            | (HRPFDetail.mobile.ilike(s))
+        )
+    rows = q.order_by(HRPFDetail.employee_name.asc()).all()
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "PF Details"
+    headers = [
+        "S.No", "UAN Number", "Employee Name", "Emp Code", "DOB",
+        "Aadhaar (Masked)", "Gender", "Father's / Husband's Name",
+        "Mobile Number", "Date of Joining", "PF Applicable",
+    ]
+    ws.append(headers)
+    style_header_row(ws)
+    for idx, r in enumerate(rows, start=1):
+        d = _pf_to_dict(r, detail=False, include_full_aadhaar=False)
+        ws.append([
+            idx,
+            d["uan_number"] or "",
+            d["employee_name"] or "",
+            d["employee_code"] or "",
+            d["date_of_birth"] or "",
+            d["aadhaar_masked"] or "",
+            d["gender"] or "",
+            d["father_or_husband_name"] or "",
+            d["mobile"] or "",
+            d["date_of_joining"] or "",
+            "Yes" if d["pf_applicable"] else "No",
+        ])
+    for col in ws.columns:
+        max_len = max(len(str(cell.value or "")) for cell in col)
+        ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 4, 12), 34)
+    return make_excel_response(wb, "PF_Details_Summary.xlsx")
+
+
+@router.get("/pf-details/{pf_id}")
+def get_pf_detail(
+    pf_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rec = db.get(HRPFDetail, pf_id)
+    if not rec:
+        raise HTTPException(404, "PF record not found.")
+    is_admin = _is_hr_admin_user(current_user, db)
+    return _pf_to_dict(rec, detail=True, include_full_aadhaar=is_admin)
+
+
+@router.post("/pf-details", status_code=201)
+def create_pf_detail(
+    payload: PFDetailCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    emp = db.get(HREmployee, payload.employee_id)
+    if not emp:
+        raise HTTPException(404, "Selected employee not found.")
+    dup = db.query(HRPFDetail).filter(HRPFDetail.employee_id == payload.employee_id).first()
+    if dup:
+        raise HTTPException(400, f"PF details already exist for {emp.name} ({emp.employee_code}). Please edit the existing record.")
+    uan = (payload.uan_number or "").strip()
+    if not uan:
+        raise HTTPException(400, "UAN Number is required.")
+    aadhaar_clean = _clean_aadhaar(payload.aadhaar_number) if payload.aadhaar_number and "X" not in payload.aadhaar_number.upper() else _clean_aadhaar(emp.aadhaar_number) if emp.aadhaar_number else None
+
+    rec = HRPFDetail(
+        employee_id=emp.id,
+        uan_number=uan,
+        employee_name=(payload.employee_name or emp.name).strip(),
+        employee_code=(payload.employee_code or emp.employee_code or "").strip() or None,
+        date_of_birth=payload.date_of_birth or emp.date_of_birth,
+        aadhaar_number=aadhaar_clean,
+        gender=(payload.gender if payload.gender is not None else emp.gender) or None,
+        father_or_husband_name=(payload.father_or_husband_name if payload.father_or_husband_name is not None else emp.father_name) or None,
+        mobile=(payload.mobile if payload.mobile is not None else emp.mobile) or None,
+        date_of_joining=payload.date_of_joining or emp.date_of_joining,
+        pf_applicable=bool(payload.pf_applicable),
+        created_by=current_user.name,
+        updated_by=current_user.name,
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    try:
+        log = SystemLog(
+            action="PF Details Created",
+            entity_type="HRPFDetail",
+            entity_name=rec.employee_name,
+            details=f"PF record added for {rec.employee_name} ({rec.employee_code}), UAN: {rec.uan_number}, Applicable: {'Yes' if rec.pf_applicable else 'No'}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return _pf_to_dict(rec, detail=True, include_full_aadhaar=True)
+
+
+@router.put("/pf-details/{pf_id}")
+def update_pf_detail(
+    pf_id: int,
+    payload: PFDetailUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    rec = db.get(HRPFDetail, pf_id)
+    if not rec:
+        raise HTTPException(404, "PF record not found.")
+    data = payload.model_dump(exclude_unset=True)
+    if "uan_number" in data:
+        uan = (data["uan_number"] or "").strip()
+        if not uan:
+            raise HTTPException(400, "UAN Number cannot be empty.")
+        rec.uan_number = uan
+    if "aadhaar_number" in data:
+        val = data["aadhaar_number"]
+        if val and "X" not in str(val).upper():
+            rec.aadhaar_number = _clean_aadhaar(val)
+        elif val == "":
+            rec.aadhaar_number = None
+    for field in ("employee_name", "employee_code", "date_of_birth", "gender", "father_or_husband_name", "mobile", "date_of_joining"):
+        if field in data:
+            setattr(rec, field, data[field] or None)
+    if "pf_applicable" in data and data["pf_applicable"] is not None:
+        rec.pf_applicable = bool(data["pf_applicable"])
+    rec.updated_by = current_user.name
+    db.commit()
+    db.refresh(rec)
+    try:
+        log = SystemLog(
+            action="PF Details Updated",
+            entity_type="HRPFDetail",
+            entity_name=rec.employee_name,
+            details=f"PF record updated for {rec.employee_name} ({rec.employee_code}), Applicable: {'Yes' if rec.pf_applicable else 'No'}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return _pf_to_dict(rec, detail=True, include_full_aadhaar=True)
+
+
+@router.delete("/pf-details/{pf_id}")
+def delete_pf_detail(
+    pf_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    rec = db.get(HRPFDetail, pf_id)
+    if not rec:
+        raise HTTPException(404, "PF record not found.")
+    emp_name = rec.employee_name
+    emp_code = rec.employee_code
+    db.delete(rec)
+    db.commit()
+    try:
+        log = SystemLog(
+            action="PF Details Deleted",
+            entity_type="HRPFDetail",
+            entity_name=emp_name,
+            details=f"PF record deleted for {emp_name} ({emp_code}) by {current_user.name}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {"success": True}
+
+
+# ─── ESI Details Endpoints ───────────────────────────────────────────────────
+
+@router.get("/esi-details")
+def list_esi_details(
+    search: Optional[str] = Query(None),
+    applicable: Optional[str] = Query(None),  # "all" | "yes" | "no"
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    target_depts = _pf_esi_allowed_depts(db, current_user, dept)
+    q = (
+        db.query(HRESIDetail)
+        .join(HREmployee, HRESIDetail.employee_id == HREmployee.id)
+        .filter(HREmployee.hr_department.in_(target_depts))
+    )
+    if applicable in ("yes", "true", "1"):
+        q = q.filter(HRESIDetail.esi_applicable == True)
+    elif applicable in ("no", "false", "0"):
+        q = q.filter(HRESIDetail.esi_applicable == False)
+    if search and search.strip():
+        s = f"%{search.strip()}%"
+        q = q.filter(
+            (HRESIDetail.ip_number.ilike(s))
+            | (HRESIDetail.uan_number.ilike(s))
+            | (HRESIDetail.employee_name.ilike(s))
+            | (HRESIDetail.employee_code.ilike(s))
+            | (HRESIDetail.mobile.ilike(s))
+        )
+    rows = q.order_by(HRESIDetail.employee_name.asc()).all()
+    items = [_esi_to_dict(r, detail=False, include_full_aadhaar=False) for r in rows]
+    return {
+        "items": items,
+        "total": len(items),
+        "applicable_count": sum(1 for r in rows if r.esi_applicable),
+        "not_applicable_count": sum(1 for r in rows if not r.esi_applicable),
+    }
+
+
+@router.get("/esi-details/export")
+def export_esi_details(
+    search: Optional[str] = Query(None),
+    applicable: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    import openpyxl
+
+    target_depts = _pf_esi_allowed_depts(db, current_user, dept)
+    q = (
+        db.query(HRESIDetail)
+        .join(HREmployee, HRESIDetail.employee_id == HREmployee.id)
+        .filter(HREmployee.hr_department.in_(target_depts))
+    )
+    if applicable in ("yes", "true", "1"):
+        q = q.filter(HRESIDetail.esi_applicable == True)
+    elif applicable in ("no", "false", "0"):
+        q = q.filter(HRESIDetail.esi_applicable == False)
+    if search and search.strip():
+        s = f"%{search.strip()}%"
+        q = q.filter(
+            (HRESIDetail.ip_number.ilike(s))
+            | (HRESIDetail.uan_number.ilike(s))
+            | (HRESIDetail.employee_name.ilike(s))
+            | (HRESIDetail.employee_code.ilike(s))
+            | (HRESIDetail.mobile.ilike(s))
+        )
+    rows = q.order_by(HRESIDetail.employee_name.asc()).all()
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "ESI Details"
+    headers = [
+        "S.No", "IP Number", "UAN Number", "Employee Name", "Emp Code", "DOB",
+        "Aadhaar (Masked)", "Gender", "Father's / Husband's Name",
+        "Mobile Number", "Date of Joining", "ESI Applicable", "Family / Nominee Details",
+    ]
+    ws.append(headers)
+    style_header_row(ws)
+    for idx, r in enumerate(rows, start=1):
+        d = _esi_to_dict(r, detail=False, include_full_aadhaar=False)
+        ws.append([
+            idx,
+            d["ip_number"] or "",
+            d["uan_number"] or "",
+            d["employee_name"] or "",
+            d["employee_code"] or "",
+            d["date_of_birth"] or "",
+            d["aadhaar_masked"] or "",
+            d["gender"] or "",
+            d["father_or_husband_name"] or "",
+            d["mobile"] or "",
+            d["date_of_joining"] or "",
+            "Yes" if d["esi_applicable"] else "No",
+            d["family_nominee_details"] or "",
+        ])
+    for col in ws.columns:
+        max_len = max(len(str(cell.value or "")) for cell in col)
+        ws.column_dimensions[col[0].column_letter].width = min(max(max_len + 4, 12), 34)
+    return make_excel_response(wb, "ESI_Details_Summary.xlsx")
+
+
+@router.get("/esi-details/{esi_id}")
+def get_esi_detail(
+    esi_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    rec = db.get(HRESIDetail, esi_id)
+    if not rec:
+        raise HTTPException(404, "ESI record not found.")
+    is_admin = _is_hr_admin_user(current_user, db)
+    return _esi_to_dict(rec, detail=True, include_full_aadhaar=is_admin)
+
+
+@router.post("/esi-details", status_code=201)
+def create_esi_detail(
+    payload: ESIDetailCreate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    emp = db.get(HREmployee, payload.employee_id)
+    if not emp:
+        raise HTTPException(404, "Selected employee not found.")
+    dup = db.query(HRESIDetail).filter(HRESIDetail.employee_id == payload.employee_id).first()
+    if dup:
+        raise HTTPException(400, f"ESI details already exist for {emp.name} ({emp.employee_code}). Please edit the existing record.")
+    ip_num = (payload.ip_number or "").strip()
+    if not ip_num:
+        raise HTTPException(400, "IP Number is required.")
+    aadhaar_clean = _clean_aadhaar(payload.aadhaar_number) if payload.aadhaar_number and "X" not in payload.aadhaar_number.upper() else _clean_aadhaar(emp.aadhaar_number) if emp.aadhaar_number else None
+
+    rec = HRESIDetail(
+        employee_id=emp.id,
+        ip_number=ip_num,
+        uan_number=(payload.uan_number or "").strip() or None,
+        employee_name=(payload.employee_name or emp.name).strip(),
+        employee_code=(payload.employee_code or emp.employee_code or "").strip() or None,
+        date_of_birth=payload.date_of_birth or emp.date_of_birth,
+        aadhaar_number=aadhaar_clean,
+        gender=(payload.gender if payload.gender is not None else emp.gender) or None,
+        father_or_husband_name=(payload.father_or_husband_name if payload.father_or_husband_name is not None else emp.father_name) or None,
+        mobile=(payload.mobile if payload.mobile is not None else emp.mobile) or None,
+        date_of_joining=payload.date_of_joining or emp.date_of_joining,
+        esi_applicable=bool(payload.esi_applicable),
+        family_nominee_details=(payload.family_nominee_details or "").strip() or None,
+        created_by=current_user.name,
+        updated_by=current_user.name,
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    try:
+        log = SystemLog(
+            action="ESI Details Created",
+            entity_type="HRESIDetail",
+            entity_name=rec.employee_name,
+            details=f"ESI record added for {rec.employee_name} ({rec.employee_code}), IP: {rec.ip_number}, Applicable: {'Yes' if rec.esi_applicable else 'No'}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return _esi_to_dict(rec, detail=True, include_full_aadhaar=True)
+
+
+@router.put("/esi-details/{esi_id}")
+def update_esi_detail(
+    esi_id: int,
+    payload: ESIDetailUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    rec = db.get(HRESIDetail, esi_id)
+    if not rec:
+        raise HTTPException(404, "ESI record not found.")
+    data = payload.model_dump(exclude_unset=True)
+    if "ip_number" in data:
+        ip_num = (data["ip_number"] or "").strip()
+        if not ip_num:
+            raise HTTPException(400, "IP Number cannot be empty.")
+        rec.ip_number = ip_num
+    if "aadhaar_number" in data:
+        val = data["aadhaar_number"]
+        if val and "X" not in str(val).upper():
+            rec.aadhaar_number = _clean_aadhaar(val)
+        elif val == "":
+            rec.aadhaar_number = None
+    for field in ("uan_number", "employee_name", "employee_code", "date_of_birth", "gender", "father_or_husband_name", "mobile", "date_of_joining", "family_nominee_details"):
+        if field in data:
+            setattr(rec, field, data[field] or None)
+    if "esi_applicable" in data and data["esi_applicable"] is not None:
+        rec.esi_applicable = bool(data["esi_applicable"])
+    rec.updated_by = current_user.name
+    db.commit()
+    db.refresh(rec)
+    try:
+        log = SystemLog(
+            action="ESI Details Updated",
+            entity_type="HRESIDetail",
+            entity_name=rec.employee_name,
+            details=f"ESI record updated for {rec.employee_name} ({rec.employee_code}), Applicable: {'Yes' if rec.esi_applicable else 'No'}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return _esi_to_dict(rec, detail=True, include_full_aadhaar=True)
+
+
+@router.delete("/esi-details/{esi_id}")
+def delete_esi_detail(
+    esi_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _require_hr_admin(current_user, db)
+    rec = db.get(HRESIDetail, esi_id)
+    if not rec:
+        raise HTTPException(404, "ESI record not found.")
+    emp_name = rec.employee_name
+    emp_code = rec.employee_code
+    db.delete(rec)
+    db.commit()
+    try:
+        log = SystemLog(
+            action="ESI Details Deleted",
+            entity_type="HRESIDetail",
+            entity_name=emp_name,
+            details=f"ESI record deleted for {emp_name} ({emp_code}) by {current_user.name}.",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {"success": True}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Employee Birthday Display Management (Super Admin)
+# ─────────────────────────────────────────────────────────────────────────────
+
+_BDAY_MONTH_NAMES = [
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+class BirthdaySettingsUpdate(BaseModel):
+    employee_ids: List[int]
+
+
+@router.get("/birthdays/today")
+def get_today_birthdays(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Returns selected employees whose birthday matches today's date."""
+    today = date.today()
+    rows = (
+        db.query(HREmployee)
+        .join(HRBirthdayDisplaySetting, HRBirthdayDisplaySetting.employee_id == HREmployee.id)
+        .filter(HREmployee.date_of_birth != None)
+        .order_by(HREmployee.name.asc())
+        .all()
+    )
+    return [
+        {
+            "employee_id": e.id,
+            "name": e.name,
+            "employee_code": e.employee_code or "",
+            "designation": e.designation or "",
+            "date_of_birth": e.date_of_birth.isoformat(),
+            "birthday_label": f"{e.date_of_birth.day} {_BDAY_MONTH_NAMES[e.date_of_birth.month]}",
+            "profile_image_url": e.profile_image_url,
+        }
+        for e in rows
+        if e.date_of_birth.month == today.month and e.date_of_birth.day == today.day
+    ]
+
+
+@router.get("/birthdays/settings")
+def get_birthday_display_settings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    """Super Admin: List all employees with their DOB and Dashboard birthday display toggle."""
+    selected_ids = {r[0] for r in db.query(HRBirthdayDisplaySetting.employee_id).all()}
+    emps = (
+        db.query(HREmployee)
+        .order_by(HREmployee.name.asc())
+        .all()
+    )
+    today = date.today()
+    items = []
+    for e in emps:
+        dob = e.date_of_birth
+        items.append({
+            "employee_id": e.id,
+            "name": e.name,
+            "employee_code": e.employee_code or "",
+            "designation": e.designation or "",
+            "hr_department": e.hr_department or "head_office",
+            "date_of_birth": dob.isoformat() if dob else None,
+            "birthday_label": f"{dob.day} {_BDAY_MONTH_NAMES[dob.month]}" if dob else None,
+            "is_today": bool(dob and dob.month == today.month and dob.day == today.day),
+            "is_active": bool(e.is_active),
+            "is_selected": e.id in selected_ids,
+        })
+    return {
+        "items": items,
+        "selected_count": len([x for x in items if x["is_selected"]]),
+        "total_count": len(items),
+    }
+
+
+@router.put("/birthdays/settings")
+def update_birthday_display_settings(
+    payload: BirthdaySettingsUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    """Super Admin: Save the set of employees whose birthdays should display on HR Dashboard."""
+    desired_ids = {int(i) for i in (payload.employee_ids or [])}
+    valid_ids = {
+        r[0]
+        for r in db.query(HREmployee.id).filter(HREmployee.id.in_(desired_ids)).all()
+    } if desired_ids else set()
+
+    existing_rows = db.query(HRBirthdayDisplaySetting).all()
+    existing_ids = {r.employee_id for r in existing_rows}
+
+    # Remove deselected
+    for r in existing_rows:
+        if r.employee_id not in valid_ids:
+            db.delete(r)
+
+    # Add newly selected
+    for emp_id in valid_ids - existing_ids:
+        db.add(HRBirthdayDisplaySetting(employee_id=emp_id, selected_by=current_user.name))
+
+    db.commit()
+    try:
+        log = SystemLog(
+            action="Birthday Settings Updated",
+            entity_type="HRBirthdayDisplaySetting",
+            entity_name="Dashboard Birthday Display",
+            details=f"Super Admin {current_user.name} updated birthday display selection ({len(valid_ids)} employee(s) selected).",
+            user=current_user.name,
+            workspace="HR",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {"success": True, "selected_count": len(valid_ids)}
