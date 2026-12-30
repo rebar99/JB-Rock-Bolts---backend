@@ -2355,7 +2355,7 @@ def correct_production_entry(entry_id: int, payload: EntryCorrectionPayload, use
     new_size_id = payload.product_size_id or old_size_id
     new_size_name = old_size_name
     if new_size_id != old_size_id:
-        sz = db.get(ProdSize, new_size_id)
+        sz = db.get(ProdProductSize, new_size_id)
         if not sz:
             raise HTTPException(status_code=404, detail="Selected product size not found.")
         new_size_name = sz.coupler_size

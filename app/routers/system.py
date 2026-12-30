@@ -32,6 +32,11 @@ from app.models.models import (
     HREmployeeCategory, HREmployee, HRGroup, HRLocation, HRAttendance, HRAttendanceClose,
     HRAttendanceTrackedEmployee, HRSalaryConfig, HRSalary, HRSalaryAudit,
     HREmployeeLeaveAccount, HRLeaveTransaction,
+    ProdSetting, ProdProductSize, ProdMachine, ProdShift, ProdEmployeeAssignment,
+    ProdPlan, ProdRawMaterialBatch, ProdRawMaterialIssue, ProdStageStock,
+    ProdStageStockLedger, ProdEntry, ProdQualityInspection, ProdRejection,
+    ProdPacking, ProdDispatch, ProdCouplerStockTx, ProdMachineDowntime,
+    ProdMachineDailyActivity, ProdAuditLog, ProdUserPermission,
     DataVerificationPermission, DataVerificationRecord,
 )
 
@@ -125,6 +130,29 @@ HR_MODELS = [
     HRLeaveTransaction,
 ]
 
+PRODUCTION_MODELS = [
+    ProdSetting,
+    ProdProductSize,
+    ProdMachine,
+    ProdShift,
+    ProdEmployeeAssignment,
+    ProdPlan,
+    ProdRawMaterialBatch,
+    ProdRawMaterialIssue,
+    ProdStageStock,
+    ProdStageStockLedger,
+    ProdEntry,
+    ProdQualityInspection,
+    ProdRejection,
+    ProdPacking,
+    ProdDispatch,
+    ProdCouplerStockTx,
+    ProdMachineDowntime,
+    ProdMachineDailyActivity,
+    ProdAuditLog,
+    ProdUserPermission,
+]
+
 MODELS = list(dict.fromkeys([
     Application,
     User,
@@ -132,6 +160,7 @@ MODELS = list(dict.fromkeys([
     *MARKETING_MODELS,
     *STORE_MODELS,
     *HR_MODELS,
+    *PRODUCTION_MODELS,
     DataVerificationPermission,
     DataVerificationRecord,
     SystemLog,
@@ -156,7 +185,7 @@ def export_database(
 ):
     """
     Export database records to a JSON structure filtered by scope.
-    scope: 'store' | 'marketing' | 'hr' | 'all'
+    scope: 'store' | 'marketing' | 'hr' | 'production' | 'all'
     """
     scope_val = (scope or "all").strip().lower()
     if scope_val == "store":
@@ -168,6 +197,9 @@ def export_database(
     elif scope_val == "hr":
         selected_models = HR_MODELS
         prefix = "hr_backup"
+    elif scope_val == "production":
+        selected_models = PRODUCTION_MODELS
+        prefix = "production_backup"
     else:
         selected_models = MODELS
         prefix = "database_backup"
@@ -357,12 +389,15 @@ async def import_database(
             has_store = any(m.__tablename__ in backup_data for m in STORE_MODELS)
             has_marketing = any(m.__tablename__ in backup_data for m in MARKETING_MODELS)
             has_hr = any(m.__tablename__ in backup_data for m in HR_MODELS)
-            if has_store and not has_marketing and not has_hr:
+            has_production = any(m.__tablename__ in backup_data for m in PRODUCTION_MODELS)
+            if has_store and not has_marketing and not has_hr and not has_production:
                 effective_scope = "store"
-            elif has_marketing and not has_store and not has_hr:
+            elif has_marketing and not has_store and not has_hr and not has_production:
                 effective_scope = "marketing"
-            elif has_hr and not has_store and not has_marketing:
+            elif has_hr and not has_store and not has_marketing and not has_production:
                 effective_scope = "hr"
+            elif has_production and not has_store and not has_marketing and not has_hr:
+                effective_scope = "production"
             else:
                 effective_scope = "all"
 
@@ -372,6 +407,8 @@ async def import_database(
             selected_models = MARKETING_MODELS
         elif effective_scope == "hr":
             selected_models = HR_MODELS
+        elif effective_scope == "production":
+            selected_models = PRODUCTION_MODELS
         else:
             selected_models = MODELS
 
@@ -386,7 +423,7 @@ async def import_database(
         # If replace mode, clear database first in correct dependency order for the scoped models
         if import_type == "replace":
             if effective_scope == "store":
-                # Only clear Store tables - Marketing, HR & Users remain 100% untouched!
+                # Only clear Store tables - Marketing, HR, Production & Users remain 100% untouched!
                 for model in reversed(STORE_MODELS):
                     try:
                         db.execute(text(f"TRUNCATE TABLE `{model.__tablename__}`;"))
@@ -394,7 +431,7 @@ async def import_database(
                         db.query(model).delete(synchronize_session=False)
                 db.commit()
             elif effective_scope == "marketing":
-                # Only clear Marketing tables - Store, HR & Users remain 100% untouched!
+                # Only clear Marketing tables - Store, HR, Production & Users remain 100% untouched!
                 for model in reversed(MARKETING_MODELS):
                     try:
                         db.execute(text(f"TRUNCATE TABLE `{model.__tablename__}`;"))
@@ -402,8 +439,16 @@ async def import_database(
                         db.query(model).delete(synchronize_session=False)
                 db.commit()
             elif effective_scope == "hr":
-                # Only clear HR tables - Store, Marketing & Users remain 100% untouched!
+                # Only clear HR tables - Store, Marketing, Production & Users remain 100% untouched!
                 for model in reversed(HR_MODELS):
+                    try:
+                        db.execute(text(f"TRUNCATE TABLE `{model.__tablename__}`;"))
+                    except Exception:
+                        db.query(model).delete(synchronize_session=False)
+                db.commit()
+            elif effective_scope == "production":
+                # Only clear Production tables - Store, Marketing, HR & Users remain 100% untouched!
+                for model in reversed(PRODUCTION_MODELS):
                     try:
                         db.execute(text(f"TRUNCATE TABLE `{model.__tablename__}`;"))
                     except Exception:
