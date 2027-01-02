@@ -1226,44 +1226,74 @@ async def lifespan(app: FastAPI):
             except Exception as e:
                 logger.warning(f"[Migration] Re-Bar Sites employee transfer skipped: {e}")
 
-            # Transfer JBEC D/W employees to jbec_d_w category
+            # Transfer JBEC D/W employees to the JBEC D/W category (works regardless of slug code or collation)
             try:
                 if inspect(conn).has_table("hr_employees") and inspect(conn).has_table("hr_employee_categories"):
-                    has_jbec_dw = conn.execute(
-                        text("SELECT 1 FROM hr_employee_categories WHERE code = 'jbec_d_w' LIMIT 1")
+                    jbec_dw_row = conn.execute(
+                        text(
+                            "SELECT code FROM hr_employee_categories "
+                            "WHERE LOWER(TRIM(name)) IN ('jbec d/w', 'jbec dw') "
+                            "   OR LOWER(TRIM(code)) IN ('jbec_d_w', 'jbec_dw') "
+                            "ORDER BY id ASC LIMIT 1"
+                        )
                     ).fetchone()
-                    if has_jbec_dw:
-                        res = conn.execute(text("""
-                            UPDATE hr_employees e
-                            SET e.hr_department = 'jbec_d_w'
-                            WHERE e.hr_department <> 'jbec_d_w'
-                              AND LOWER(TRIM(COALESCE(e.group_name, ''))) IN ('jbec d/w', 'jbec dw')
-                              AND NOT EXISTS (
-                                  SELECT 1 FROM (SELECT employee_code FROM hr_employees WHERE hr_department = 'jbec_d_w') t
-                                  WHERE t.employee_code = e.employee_code
-                              )
-                        """))
-                        if res.rowcount:
-                            logger.info(f"[Migration] Transferred {res.rowcount} JBEC D/W employee(s) to jbec_d_w")
+                    if jbec_dw_row and jbec_dw_row[0]:
+                        dw_code = jbec_dw_row[0]
+                        existing_dw_codes = {
+                            (r[0] or "").strip()
+                            for r in conn.execute(
+                                text("SELECT employee_code FROM hr_employees WHERE hr_department = :code"),
+                                {"code": dw_code},
+                            ).fetchall()
+                        }
+                        candidates = conn.execute(
+                            text(
+                                "SELECT id, employee_code, location FROM hr_employees "
+                                "WHERE hr_department <> :code "
+                                "  AND LOWER(TRIM(COALESCE(group_name, ''))) IN ('jbec d/w', 'jbec dw')"
+                            ),
+                            {"code": dw_code},
+                        ).fetchall()
+                        moved_count = 0
+                        for eid, ecode, eloc in candidates:
+                            ecode_clean = (ecode or "").strip()
+                            if ecode_clean in existing_dw_codes:
+                                continue
+                            conn.execute(
+                                text("UPDATE hr_employees SET hr_department = :code WHERE id = :eid"),
+                                {"code": dw_code, "eid": eid},
+                            )
+                            existing_dw_codes.add(ecode_clean)
+                            moved_count += 1
+                        if moved_count:
+                            logger.info(f"[Migration] Transferred {moved_count} JBEC D/W employee(s) to {dw_code}")
                         if inspect(conn).has_table("hr_groups"):
-                            conn.execute(text("""
-                                INSERT INTO hr_groups (name, hr_department, created_by)
-                                SELECT 'JBEC D/W', 'jbec_d_w', 'System'
-                                FROM DUAL
-                                WHERE NOT EXISTS (
-                                    SELECT 1 FROM hr_groups WHERE hr_department = 'jbec_d_w' AND LOWER(TRIM(name)) IN ('jbec d/w', 'jbec dw')
+                            has_dw_grp = conn.execute(
+                                text(
+                                    "SELECT 1 FROM hr_groups "
+                                    "WHERE hr_department = :code "
+                                    "  AND LOWER(TRIM(name)) IN ('jbec d/w', 'jbec dw') LIMIT 1"
+                                ),
+                                {"code": dw_code},
+                            ).fetchone()
+                            if not has_dw_grp:
+                                conn.execute(
+                                    text("INSERT INTO hr_groups (name, hr_department, created_by) VALUES ('JBEC D/W', :code, 'System')"),
+                                    {"code": dw_code},
                                 )
-                            """))
                             used_dw_depts = {
                                 r[0] for r in conn.execute(text(
                                     "SELECT DISTINCT hr_department FROM hr_employees "
                                     "WHERE LOWER(TRIM(COALESCE(group_name, ''))) IN ('jbec d/w', 'jbec dw')"
                                 )).fetchall()
                             }
-                            old_dw_grps = conn.execute(text(
-                                "SELECT id, hr_department FROM hr_groups "
-                                "WHERE hr_department <> 'jbec_d_w' AND LOWER(TRIM(name)) IN ('jbec d/w', 'jbec dw')"
-                            )).fetchall()
+                            old_dw_grps = conn.execute(
+                                text(
+                                    "SELECT id, hr_department FROM hr_groups "
+                                    "WHERE hr_department <> :code AND LOWER(TRIM(name)) IN ('jbec d/w', 'jbec dw')"
+                                ),
+                                {"code": dw_code},
+                            ).fetchall()
                             for gid, gdept in old_dw_grps:
                                 if gdept not in used_dw_depts:
                                     conn.execute(text("DELETE FROM hr_groups WHERE id = :gid"), {"gid": gid})
@@ -1271,17 +1301,23 @@ async def lifespan(app: FastAPI):
                         if inspect(conn).has_table("hr_locations"):
                             existing_dw_locs = {
                                 (r[0] or "").strip().lower()
-                                for r in conn.execute(text("SELECT name FROM hr_locations WHERE hr_department = 'jbec_d_w'")).fetchall()
+                                for r in conn.execute(
+                                    text("SELECT name FROM hr_locations WHERE hr_department = :code"),
+                                    {"code": dw_code},
+                                ).fetchall()
                             }
                             dw_emp_locs = [
                                 (r[0] or "").strip()
-                                for r in conn.execute(text("SELECT DISTINCT location FROM hr_employees WHERE hr_department = 'jbec_d_w' AND TRIM(COALESCE(location, '')) <> ''")).fetchall()
+                                for r in conn.execute(
+                                    text("SELECT DISTINCT location FROM hr_employees WHERE hr_department = :code AND TRIM(COALESCE(location, '')) <> ''"),
+                                    {"code": dw_code},
+                                ).fetchall()
                             ]
                             for loc_name in dw_emp_locs:
                                 if loc_name and loc_name.lower() not in existing_dw_locs:
                                     conn.execute(
-                                        text("INSERT INTO hr_locations (name, hr_department, created_by) VALUES (:nm, 'jbec_d_w', 'System')"),
-                                        {"nm": loc_name},
+                                        text("INSERT INTO hr_locations (name, hr_department, created_by) VALUES (:nm, :code, 'System')"),
+                                        {"nm": loc_name, "code": dw_code},
                                     )
                                     existing_dw_locs.add(loc_name.lower())
             except Exception as e:
