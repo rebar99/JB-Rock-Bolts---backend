@@ -1802,6 +1802,31 @@ class HRAttendanceClose(Base):
     __table_args__ = (UniqueConstraint("month", "year", "hr_department", name="uq_hr_attendance_close_dept"),)
 
 
+class HRAttendanceChangeRequest(Base):
+    """Approval request for changing a locked attendance entry."""
+    __tablename__ = "hr_attendance_change_requests"
+    id = Column(Integer, primary_key=True, index=True)
+    employee_id = Column(Integer, ForeignKey("hr_employees.id", ondelete="CASCADE"), nullable=False, index=True)
+    hr_department = Column(String(30), nullable=False, default="head_office", server_default="head_office", index=True)
+    attendance_date = Column(Date, nullable=False, index=True)
+    old_status = Column(String(10), nullable=True)
+    new_status = Column(String(10), nullable=False)
+    new_leave_duration = Column(Float, nullable=True)
+    reason = Column(Text, nullable=False)
+    status = Column(String(20), nullable=False, default="pending", server_default="pending", index=True)  # pending | approved | rejected
+    requested_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    requested_by_name = Column(String(150), nullable=True)
+    requested_at = Column(DateTime, server_default=func.now())
+    approver_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
+    approver_name = Column(String(150), nullable=True)
+    reviewed_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_by_name = Column(String(150), nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    review_remarks = Column(Text, nullable=True)
+
+    employee = relationship("HREmployee")
+
+
 class HRAttendanceTrackedEmployee(Base):
     """Employees explicitly selected for Attendance Performance & Sunday Working tracking."""
     __tablename__ = "hr_attendance_tracked_employees"

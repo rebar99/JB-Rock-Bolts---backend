@@ -5,7 +5,7 @@ Endpoints: /api/hr/...
 import calendar
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.models.models import (
     HRAttendance,
+    HRAttendanceChangeRequest,
     HRAttendanceClose,
     HRAttendanceTrackedEmployee,
     HRBirthdayDisplaySetting,
@@ -275,7 +276,7 @@ def delete_employee_category(
     return {"success": True}
 
 
-ATTENDANCE_AUTO_LOCK_HOURS = 96
+ATTENDANCE_AUTO_LOCK_HOURS = 48
 
 
 def _is_attendance_locked(rec: Optional[HRAttendance]) -> bool:
@@ -283,12 +284,60 @@ def _is_attendance_locked(rec: Optional[HRAttendance]) -> bool:
         return False
     if getattr(rec, "is_locked", False):
         return True
-    ref_dt = getattr(rec, "updated_at", None) or getattr(rec, "created_at", None)
+    # Timer always starts from when attendance was FIRST marked (created_at), never resets on edit
+    ref_dt = getattr(rec, "created_at", None) or getattr(rec, "updated_at", None)
     if not ref_dt:
         return False
     if ref_dt.tzinfo is not None:
         ref_dt = ref_dt.replace(tzinfo=None)
-    return (datetime.now() - ref_dt).total_seconds() >= ATTENDANCE_AUTO_LOCK_HOURS * 3600
+    return (datetime.utcnow() - ref_dt).total_seconds() >= ATTENDANCE_AUTO_LOCK_HOURS * 3600
+
+
+def _month_auto_lock_info(db: Session, month: int, year: int, depts: list[str]) -> dict:
+    """Compute auto-lock status and remaining countdown for a past month based on earliest mark time (created_at)."""
+    today = date.today()
+    if (year, month) >= (today.year, today.month) or not depts:
+        return {"is_auto_locked": False, "auto_lock_at": None, "remaining_seconds": None}
+    rows = (
+        db.query(HRAttendance.created_at, HRAttendance.updated_at, HRAttendance.is_locked)
+        .join(HREmployee, HREmployee.id == HRAttendance.employee_id)
+        .filter(
+            HREmployee.hr_department.in_(depts),
+            HRAttendance.month == month,
+            HRAttendance.year == year,
+        )
+        .all()
+    )
+    if not rows:
+        return {"is_auto_locked": False, "auto_lock_at": None, "remaining_seconds": None}
+    now = datetime.utcnow()
+    threshold_sec = ATTENDANCE_AUTO_LOCK_HOURS * 3600
+    latest_lock_dt = None
+    for created_at, updated_at, is_locked in rows:
+        if is_locked:
+            continue
+        ref_dt = created_at or updated_at
+        if not ref_dt:
+            return {"is_auto_locked": False, "auto_lock_at": None, "remaining_seconds": None}
+        if ref_dt.tzinfo is not None:
+            ref_dt = ref_dt.replace(tzinfo=None)
+        lock_dt = ref_dt + timedelta(seconds=threshold_sec)
+        if lock_dt > now:
+            if latest_lock_dt is None or lock_dt > latest_lock_dt:
+                latest_lock_dt = lock_dt
+    if latest_lock_dt is None:
+        return {"is_auto_locked": True, "auto_lock_at": None, "remaining_seconds": 0}
+    remaining = max(0, int((latest_lock_dt - now).total_seconds()))
+    return {
+        "is_auto_locked": False,
+        "auto_lock_at": latest_lock_dt.isoformat() + "Z",
+        "remaining_seconds": remaining,
+    }
+
+
+def _is_month_auto_locked(db: Session, month: int, year: int, depts: list[str]) -> bool:
+    """Return True when a past month has attendance records and all of them are locked (>48h since first mark)."""
+    return bool(_month_auto_lock_info(db, month, year, depts)["is_auto_locked"])
 
 
 def _target_depts(db: Session, user: User, dept: str) -> list[str]:
@@ -632,7 +681,7 @@ def hr_dashboard(
         HRAttendanceClose.month == sel_month, HRAttendanceClose.year == sel_year,
         HRAttendanceClose.is_closed == True,
     ).first()
-    is_attendance_closed = bool(att_close and att_close.is_closed)
+    is_attendance_closed = bool(att_close and att_close.is_closed) or _is_month_auto_locked(db, sel_month, sel_year, allowed_depts)
 
     employees_present_in_month = db.query(func.count(func.distinct(HRAttendance.employee_id))).join(
         HREmployee, HRAttendance.employee_id == HREmployee.id
@@ -794,8 +843,8 @@ def hr_dashboard(
             "total_payout": m_total,
             "salary_paid": m_paid,
             "salary_pending": m_pending,
-            "is_attendance_closed": bool(m_close and m_close.is_closed),
-            "closed_by": m_close.closed_by if m_close and m_close.is_closed else None,
+            "is_attendance_closed": bool(m_close and m_close.is_closed) or _is_month_auto_locked(db, m, y, allowed_depts),
+            "closed_by": m_close.closed_by if m_close and m_close.is_closed else ("Auto-locked (48 hrs)" if _is_month_auto_locked(db, m, y, allowed_depts) else None),
             "salaries_count": len(m_sals),
         })
 
@@ -1353,7 +1402,10 @@ def create_employee(
     grp_val = (payload.group_name or "").strip()
     if not grp_val:
         raise HTTPException(400, "Group Name is mandatory. Please select a Group Name.")
-    grp_obj = db.query(HRGroup).filter(HRGroup.hr_department == dept, func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
+    grp_obj = db.query(HRGroup).filter(
+        HRGroup.hr_department.in_(_target_depts(db, current_user, dept)),
+        func.lower(func.trim(HRGroup.name)) == grp_val.lower(),
+    ).first()
     if not grp_obj:
         raise HTTPException(400, f"Selected Group Name '{grp_val}' does not exist. Please ask Admin to create it first.")
     data = payload.model_dump(exclude_unset=True)
@@ -1448,7 +1500,10 @@ def update_employee(
         grp_val = (data["group_name"] or "").strip()
         if not grp_val:
             raise HTTPException(400, "Group Name is mandatory. Please select a Group Name.")
-        grp_obj = db.query(HRGroup).filter(HRGroup.hr_department == dept, func.lower(func.trim(HRGroup.name)) == grp_val.lower()).first()
+        grp_obj = db.query(HRGroup).filter(
+        HRGroup.hr_department.in_(_target_depts(db, current_user, dept)),
+        func.lower(func.trim(HRGroup.name)) == grp_val.lower(),
+    ).first()
         if not grp_obj:
             raise HTTPException(400, f"Selected Group Name '{grp_val}' does not exist.")
         data["group_name"] = grp_obj.name
@@ -1786,7 +1841,10 @@ def get_monthly_attendance(
         close_rec = db.query(HRAttendanceClose).filter(
             HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
         ).first()
-    is_closed = close_rec.is_closed if close_rec else False
+    target_depts = _target_depts(db, current_user, dept)
+    manually_closed = bool(close_rec and close_rec.is_closed)
+    auto_locked = (not manually_closed) and _is_month_auto_locked(db, month, year, target_depts)
+    is_closed = manually_closed or auto_locked
 
     result = []
     for emp in employees:
@@ -1870,7 +1928,7 @@ def mark_attendance(
         ).first()
         if existing:
             if _is_attendance_locked(existing):
-                raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
+                raise HTTPException(403, "Attendance for this date is automatically locked after 48 hours.")
             try:
                 hr_leave.reverse_attendance_leave_if_needed(
                     db, existing, actor=current_user.name, reason="attendance cleared"
@@ -1909,7 +1967,7 @@ def mark_attendance(
         HRAttendance.attendance_date == payload.attendance_date,
     ).first()
     if existing and _is_attendance_locked(existing):
-        raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
+        raise HTTPException(403, "Attendance for this date is automatically locked after 48 hours.")
     old_status = existing.status if existing else "Unmarked"
     try:
         if existing:
@@ -1995,14 +2053,16 @@ def bulk_mark_attendance(
     current_user: User = Depends(get_current_user),
     dept: str = Depends(get_hr_department),
 ):
+    target_depts = _target_depts(db, current_user, dept)
     active_emp_rows = db.query(HREmployee.id, HREmployee.date_of_joining, HREmployee.name).filter(
-        HREmployee.hr_department == dept, HREmployee.is_active == True
+        HREmployee.hr_department.in_(target_depts), HREmployee.is_active == True
     ).all()
     active_emp_doj = {e.id: e.date_of_joining for e in active_emp_rows}
     active_emp_names = {e.id: e.name for e in active_emp_rows}
     valid_records = []
     for rec in payload.records:
-        if rec.attendance_date > date.today():
+        # Allow Weekly Off (WO) to be pre-marked for the full month; keep other statuses restricted up to today
+        if rec.status != "WO" and rec.attendance_date > date.today():
             continue  # Future dates are skipped
         if rec.employee_id not in active_emp_doj:
             continue  # Inactive employees are skipped
@@ -2112,16 +2172,39 @@ def attendance_close_status(
         rec = db.query(HRAttendanceClose).filter(
             HRAttendanceClose.hr_department == dept, HRAttendanceClose.month == month, HRAttendanceClose.year == year,
         ).first()
+    target_depts = _target_depts(db, current_user, dept)
+    manually_closed = bool(rec and rec.is_closed)
+    lock_info = _month_auto_lock_info(db, month, year, target_depts) if not manually_closed else {"is_auto_locked": False, "auto_lock_at": None, "remaining_seconds": None}
+    auto_locked = bool(lock_info["is_auto_locked"])
     if not rec:
-        return {"month": month, "year": year, "is_closed": False}
+        if auto_locked:
+            return {
+                "month": month, "year": year,
+                "is_closed": True,
+                "auto_locked": True,
+                "closed_by": "Auto-locked (48 hrs)",
+                "closed_at": None,
+                "auto_lock_at": None,
+                "remaining_seconds": 0,
+            }
+        return {
+            "month": month, "year": year,
+            "is_closed": False,
+            "auto_locked": False,
+            "auto_lock_at": lock_info["auto_lock_at"],
+            "remaining_seconds": lock_info["remaining_seconds"],
+        }
     return {
         "month": month, "year": year,
-        "is_closed": rec.is_closed,
-        "closed_by": rec.closed_by,
+        "is_closed": manually_closed or auto_locked,
+        "auto_locked": auto_locked,
+        "closed_by": rec.closed_by if manually_closed else ("Auto-locked (48 hrs)" if auto_locked else rec.closed_by),
         "closed_at": rec.closed_at.isoformat() if rec.closed_at else None,
         "reopened_by": rec.reopened_by,
         "reopened_at": rec.reopened_at.isoformat() if rec.reopened_at else None,
         "notes": getattr(rec, "notes", None),
+        "auto_lock_at": None if (manually_closed or auto_locked) else lock_info["auto_lock_at"],
+        "remaining_seconds": 0 if (manually_closed or auto_locked) else lock_info["remaining_seconds"],
     }
 
 
@@ -2211,6 +2294,402 @@ def reopen_attendance(
 
 
 # ─────────────────────────────────────────────
+# Locked Attendance Change Approval Workflow
+# ─────────────────────────────────────────────
+
+_ATT_APPROVER_CONFIG_KEY = "attendance_change_approver_user_id"
+_ATT_APPROVER_CONFIG_DEPT = "global"
+
+
+class AttendanceChangeApproverPayload(BaseModel):
+    user_id: int
+
+
+class AttendanceChangeRequestCreatePayload(BaseModel):
+    employee_id: int
+    attendance_date: date
+    new_status: str
+    new_leave_duration: Optional[float] = None
+    reason: str
+
+
+class AttendanceChangeReviewPayload(BaseModel):
+    remarks: Optional[str] = None
+
+
+def _get_configured_att_approver(db: Session) -> Optional[User]:
+    cfg = db.query(HRSalaryConfig).filter(
+        HRSalaryConfig.config_key == _ATT_APPROVER_CONFIG_KEY,
+        HRSalaryConfig.hr_department == _ATT_APPROVER_CONFIG_DEPT,
+    ).first()
+    if not cfg or not cfg.config_value:
+        return None
+    try:
+        uid = int(str(cfg.config_value).strip())
+    except ValueError:
+        return None
+    return db.get(User, uid)
+
+
+def _serialize_att_change_req(r: HRAttendanceChangeRequest) -> dict:
+    emp = r.employee
+    return {
+        "id": r.id,
+        "employee_id": r.employee_id,
+        "employee_code": emp.employee_code if emp else "",
+        "employee_name": emp.name if emp else "",
+        "group_name": emp.group_name if emp else "",
+        "hr_department": r.hr_department,
+        "attendance_date": r.attendance_date.isoformat() if r.attendance_date else None,
+        "old_status": r.old_status,
+        "new_status": r.new_status,
+        "new_leave_duration": r.new_leave_duration,
+        "reason": r.reason,
+        "status": r.status,
+        "requested_by_id": r.requested_by_id,
+        "requested_by_name": r.requested_by_name,
+        "requested_at": r.requested_at.isoformat() if r.requested_at else None,
+        "approver_id": r.approver_id,
+        "approver_name": r.approver_name,
+        "reviewed_by_id": r.reviewed_by_id,
+        "reviewed_by_name": r.reviewed_by_name,
+        "reviewed_at": r.reviewed_at.isoformat() if r.reviewed_at else None,
+        "review_remarks": r.review_remarks,
+    }
+
+
+@router.get("/attendance/change-approver")
+def get_attendance_change_approver(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    approver = _get_configured_att_approver(db)
+    is_approver = bool(approver and current_user.id == approver.id)
+    return {
+        "approver_user_id": approver.id if approver else None,
+        "approver_name": approver.name if approver else None,
+        "approver_email": approver.email if approver else None,
+        "can_approve": bool(current_user.is_super_admin or is_approver),
+        "is_super_admin": bool(current_user.is_super_admin),
+    }
+
+
+@router.get("/attendance/change-approver/candidates")
+def list_attendance_change_approver_candidates(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    users = (
+        db.query(User)
+        .filter(User.is_active == True)
+        .order_by(User.name.asc())
+        .all()
+    )
+    return [
+        {
+            "id": u.id,
+            "name": u.name,
+            "email": u.email,
+            "is_super_admin": bool(u.is_super_admin),
+        }
+        for u in users
+    ]
+
+
+@router.put("/attendance/change-approver")
+def set_attendance_change_approver(
+    payload: AttendanceChangeApproverPayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_super_admin),
+):
+    target_user = db.get(User, payload.user_id)
+    if not target_user or not target_user.is_active:
+        raise HTTPException(404, "Selected user not found or inactive.")
+    cfg = db.query(HRSalaryConfig).filter(
+        HRSalaryConfig.config_key == _ATT_APPROVER_CONFIG_KEY,
+        HRSalaryConfig.hr_department == _ATT_APPROVER_CONFIG_DEPT,
+    ).first()
+    if cfg:
+        cfg.config_value = str(target_user.id)
+        cfg.updated_by = current_user.name
+    else:
+        db.add(HRSalaryConfig(
+            config_key=_ATT_APPROVER_CONFIG_KEY,
+            config_value=str(target_user.id),
+            description="User ID allowed to approve locked HR attendance change requests",
+            updated_by=current_user.name,
+            hr_department=_ATT_APPROVER_CONFIG_DEPT,
+        ))
+    db.commit()
+    try:
+        log = SystemLog(
+            action="Attendance Approver Updated",
+            entity_type="HRSalaryConfig",
+            entity_name=target_user.name,
+            details=f"Super Admin {current_user.name} set '{target_user.name}' ({target_user.email}) as locked attendance change approver.",
+            user=current_user.name,
+            workspace="hr_head_office",
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+    return {
+        "success": True,
+        "approver_user_id": target_user.id,
+        "approver_name": target_user.name,
+        "approver_email": target_user.email,
+    }
+
+
+@router.post("/attendance/change-requests", status_code=201)
+def create_attendance_change_request(
+    payload: AttendanceChangeRequestCreatePayload,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(400, "Reason is required to request an attendance change.")
+    if payload.attendance_date > date.today():
+        raise HTTPException(400, "Cannot request attendance change for future dates.")
+    new_status = (payload.new_status or "").strip().upper()
+    if new_status not in VALID_STATUSES:
+        raise HTTPException(400, f"Invalid status. Use: {sorted(VALID_STATUSES)}")
+    emp = _get_dept_employee(db, payload.employee_id, dept, current_user)
+    if not emp.is_active:
+        raise HTTPException(400, f"Cannot change attendance: {emp.name} is Inactive.")
+    if emp.date_of_joining and payload.attendance_date < emp.date_of_joining:
+        raise HTTPException(400, f"Cannot mark attendance before joining date ({emp.date_of_joining.strftime('%d-%m-%Y')}).")
+
+    leave_duration = None
+    if new_status in ("PL", "L", "CCL"):
+        leave_duration = float(payload.new_leave_duration) if payload.new_leave_duration is not None else 1.0
+        if leave_duration not in (0.5, 1.0):
+            raise HTTPException(400, "Leave duration must be 1.0 (Full Day) or 0.5 (Half Day).")
+
+    approver = _get_configured_att_approver(db)
+    if not approver:
+        raise HTTPException(400, "No attendance change approver is configured yet. Please ask Super Admin to select an approver.")
+
+    existing = db.query(HRAttendance).filter(
+        HRAttendance.employee_id == payload.employee_id,
+        HRAttendance.attendance_date == payload.attendance_date,
+    ).first()
+    old_status = existing.status if existing else "Unmarked"
+
+    dup = db.query(HRAttendanceChangeRequest).filter(
+        HRAttendanceChangeRequest.employee_id == payload.employee_id,
+        HRAttendanceChangeRequest.attendance_date == payload.attendance_date,
+        HRAttendanceChangeRequest.status == "pending",
+    ).first()
+    if dup:
+        raise HTTPException(400, "A pending approval request already exists for this employee and date.")
+
+    req = HRAttendanceChangeRequest(
+        employee_id=emp.id,
+        hr_department=emp.hr_department or "head_office",
+        attendance_date=payload.attendance_date,
+        old_status=old_status,
+        new_status=new_status,
+        new_leave_duration=leave_duration,
+        reason=reason,
+        status="pending",
+        requested_by_id=current_user.id,
+        requested_by_name=current_user.name,
+        approver_id=approver.id,
+        approver_name=approver.name,
+    )
+    db.add(req)
+    db.commit()
+    db.refresh(req)
+
+    try:
+        log = SystemLog(
+            action="Attendance Change Requested",
+            entity_type="HRAttendanceChangeRequest",
+            entity_id=req.id,
+            entity_name=f"{emp.name} ({payload.attendance_date.isoformat()})",
+            details=f"{current_user.name} requested change {old_status} → {new_status} for {emp.name} on {payload.attendance_date.strftime('%d-%m-%Y')}. Reason: {reason}. Sent to {approver.name} for approval.",
+            user=current_user.name,
+            workspace=_hr_log_workspace(emp.hr_department or "head_office"),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+
+    return {"success": True, "request": _serialize_att_change_req(req)}
+
+
+@router.get("/attendance/change-requests")
+def list_attendance_change_requests(
+    status: Optional[str] = Query(None),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    dept: str = Depends(get_hr_department),
+):
+    approver = _get_configured_att_approver(db)
+    can_approve = bool(current_user.is_super_admin or (approver and current_user.id == approver.id))
+    q = db.query(HRAttendanceChangeRequest)
+    if not can_approve:
+        q = q.filter(HRAttendanceChangeRequest.requested_by_id == current_user.id)
+    if status and status.lower() in ("pending", "approved", "rejected"):
+        q = q.filter(HRAttendanceChangeRequest.status == status.lower())
+    rows = q.order_by(HRAttendanceChangeRequest.id.desc()).limit(200).all()
+    pending_count_q = db.query(func.count(HRAttendanceChangeRequest.id)).filter(
+        HRAttendanceChangeRequest.status == "pending"
+    )
+    if not can_approve:
+        pending_count_q = pending_count_q.filter(HRAttendanceChangeRequest.requested_by_id == current_user.id)
+    return {
+        "can_approve": can_approve,
+        "pending_count": pending_count_q.scalar() or 0,
+        "requests": [_serialize_att_change_req(r) for r in rows],
+    }
+
+
+@router.post("/attendance/change-requests/{req_id}/approve")
+def approve_attendance_change_request(
+    req_id: int,
+    payload: AttendanceChangeReviewPayload = AttendanceChangeReviewPayload(),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    req = db.get(HRAttendanceChangeRequest, req_id)
+    if not req:
+        raise HTTPException(404, "Approval request not found.")
+    if req.status != "pending":
+        raise HTTPException(400, f"Request is already {req.status}.")
+    approver = _get_configured_att_approver(db)
+    if not (current_user.is_super_admin or (approver and current_user.id == approver.id)):
+        raise HTTPException(403, "Only the configured approver or Super Admin can approve this request.")
+
+    emp = db.get(HREmployee, req.employee_id)
+    if not emp:
+        raise HTTPException(404, "Employee not found.")
+
+    is_leave_status = req.new_status in ("PL", "L", "CCL")
+    leave_duration = float(req.new_leave_duration or 1.0) if is_leave_status else None
+
+    try:
+        existing = db.query(HRAttendance).filter(
+            HRAttendance.employee_id == req.employee_id,
+            HRAttendance.attendance_date == req.attendance_date,
+        ).first()
+        if existing:
+            hr_leave.reverse_attendance_leave_if_needed(
+                db, existing, actor=current_user.name, reason="locked attendance change approved"
+            )
+            existing.status = req.new_status
+            existing.leave_duration = leave_duration
+            existing.updated_by = current_user.name
+            att_rec = existing
+        else:
+            att_rec = HRAttendance(
+                employee_id=req.employee_id,
+                attendance_date=req.attendance_date,
+                status=req.new_status,
+                leave_duration=leave_duration,
+                month=req.attendance_date.month,
+                year=req.attendance_date.year,
+                created_by=current_user.name,
+            )
+            db.add(att_rec)
+        db.flush()
+
+        if req.attendance_date >= hr_leave.LEAVE_START_DATE:
+            if is_leave_status:
+                hr_leave.apply_attendance_leave_deduction(
+                    db, att_rec, float(leave_duration or 1.0), actor=current_user.name
+                )
+            else:
+                hr_leave.sync_employee_leave_year(
+                    db, req.employee_id, req.attendance_date.year, actor=current_user.name
+                )
+
+        req.status = "approved"
+        req.reviewed_by_id = current_user.id
+        req.reviewed_by_name = current_user.name
+        req.reviewed_at = datetime.utcnow()
+        req.review_remarks = (payload.remarks or "").strip() or None
+        db.commit()
+        db.refresh(req)
+    except Exception:
+        db.rollback()
+        raise
+
+    try:
+        log = SystemLog(
+            action="Attendance Change Approved",
+            entity_type="HRAttendanceChangeRequest",
+            entity_id=req.id,
+            entity_name=f"{emp.name} ({req.attendance_date.isoformat()})",
+            details=f"{current_user.name} approved attendance change for {emp.name} on {req.attendance_date.strftime('%d-%m-%Y')}: {req.old_status} → {req.new_status}. Requested by {req.requested_by_name}.",
+            user=current_user.name,
+            workspace=_hr_log_workspace(emp.hr_department or "head_office"),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+
+    return {"success": True, "request": _serialize_att_change_req(req)}
+
+
+@router.post("/attendance/change-requests/{req_id}/reject")
+def reject_attendance_change_request(
+    req_id: int,
+    payload: AttendanceChangeReviewPayload = AttendanceChangeReviewPayload(),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    req = db.get(HRAttendanceChangeRequest, req_id)
+    if not req:
+        raise HTTPException(404, "Approval request not found.")
+    if req.status != "pending":
+        raise HTTPException(400, f"Request is already {req.status}.")
+    approver = _get_configured_att_approver(db)
+    if not (current_user.is_super_admin or (approver and current_user.id == approver.id)):
+        raise HTTPException(403, "Only the configured approver or Super Admin can reject this request.")
+
+    req.status = "rejected"
+    req.reviewed_by_id = current_user.id
+    req.reviewed_by_name = current_user.name
+    req.reviewed_at = datetime.utcnow()
+    req.review_remarks = (payload.remarks or "").strip() or None
+    db.commit()
+    db.refresh(req)
+
+    try:
+        emp = req.employee
+        log = SystemLog(
+            action="Attendance Change Rejected",
+            entity_type="HRAttendanceChangeRequest",
+            entity_id=req.id,
+            entity_name=f"{emp.name if emp else req.employee_id} ({req.attendance_date.isoformat()})",
+            details=f"{current_user.name} rejected attendance change for {emp.name if emp else req.employee_id} on {req.attendance_date.strftime('%d-%m-%Y')}: {req.old_status} → {req.new_status}." + (f" Remarks: {req.review_remarks}" if req.review_remarks else ""),
+            user=current_user.name,
+            workspace=_hr_log_workspace(req.hr_department or "head_office"),
+        )
+        db.add(log)
+        db.commit()
+        db.refresh(log)
+        notifications.broadcast(log)
+    except Exception:
+        pass
+
+    return {"success": True, "request": _serialize_att_change_req(req)}
+
+
+# ─────────────────────────────────────────────
 # OT (Overtime) – Save & Fetch
 # ─────────────────────────────────────────────
 
@@ -2252,9 +2731,7 @@ def mark_ot(
         HRAttendance.attendance_date == payload.attendance_date,
     ).first()
     if existing and _is_attendance_locked(existing):
-        raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
-    if existing and _is_attendance_locked(existing):
-        raise HTTPException(403, "Attendance for this date is automatically locked after 96 hours.")
+        raise HTTPException(403, "Attendance for this date is automatically locked after 48 hours.")
 
     if existing:
         # Update only OT fields — do NOT touch status

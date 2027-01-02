@@ -1194,6 +1194,19 @@ async def lifespan(app: FastAPI):
                                 SELECT 1 FROM hr_groups WHERE hr_department = 'site' AND LOWER(TRIM(name)) = 're-bar sites'
                             )
                         """))
+                        # Remove leftover duplicate 'Re-Bar Sites' group from head_office if no head_office employee uses it
+                        del_res = conn.execute(text("""
+                            DELETE FROM hr_groups
+                            WHERE hr_department = 'head_office'
+                              AND LOWER(TRIM(name)) IN ('re-bar sites', 'rebar sites')
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM hr_employees
+                                  WHERE hr_department = 'head_office'
+                                    AND LOWER(TRIM(COALESCE(group_name, ''))) IN ('re-bar sites', 'rebar sites')
+                              )
+                        """))
+                        if del_res.rowcount:
+                            logger.info(f"[Migration] Removed {del_res.rowcount} duplicate Re-Bar Sites group(s) from head_office")
                     if inspect(conn).has_table("hr_locations"):
                         existing_site_locs = {
                             (r[0] or "").strip().lower()
@@ -1212,6 +1225,67 @@ async def lifespan(app: FastAPI):
                                 existing_site_locs.add(loc_name.lower())
             except Exception as e:
                 logger.warning(f"[Migration] Re-Bar Sites employee transfer skipped: {e}")
+
+            # Transfer JBEC D/W employees to jbec_d_w category
+            try:
+                if inspect(conn).has_table("hr_employees") and inspect(conn).has_table("hr_employee_categories"):
+                    has_jbec_dw = conn.execute(
+                        text("SELECT 1 FROM hr_employee_categories WHERE code = 'jbec_d_w' LIMIT 1")
+                    ).fetchone()
+                    if has_jbec_dw:
+                        res = conn.execute(text("""
+                            UPDATE hr_employees e
+                            SET e.hr_department = 'jbec_d_w'
+                            WHERE e.hr_department <> 'jbec_d_w'
+                              AND LOWER(TRIM(COALESCE(e.group_name, ''))) IN ('jbec d/w', 'jbec dw')
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM (SELECT employee_code FROM hr_employees WHERE hr_department = 'jbec_d_w') t
+                                  WHERE t.employee_code = e.employee_code
+                              )
+                        """))
+                        if res.rowcount:
+                            logger.info(f"[Migration] Transferred {res.rowcount} JBEC D/W employee(s) to jbec_d_w")
+                        if inspect(conn).has_table("hr_groups"):
+                            conn.execute(text("""
+                                INSERT INTO hr_groups (name, hr_department, created_by)
+                                SELECT 'JBEC D/W', 'jbec_d_w', 'System'
+                                FROM DUAL
+                                WHERE NOT EXISTS (
+                                    SELECT 1 FROM hr_groups WHERE hr_department = 'jbec_d_w' AND LOWER(TRIM(name)) IN ('jbec d/w', 'jbec dw')
+                                )
+                            """))
+                            used_dw_depts = {
+                                r[0] for r in conn.execute(text(
+                                    "SELECT DISTINCT hr_department FROM hr_employees "
+                                    "WHERE LOWER(TRIM(COALESCE(group_name, ''))) IN ('jbec d/w', 'jbec dw')"
+                                )).fetchall()
+                            }
+                            old_dw_grps = conn.execute(text(
+                                "SELECT id, hr_department FROM hr_groups "
+                                "WHERE hr_department <> 'jbec_d_w' AND LOWER(TRIM(name)) IN ('jbec d/w', 'jbec dw')"
+                            )).fetchall()
+                            for gid, gdept in old_dw_grps:
+                                if gdept not in used_dw_depts:
+                                    conn.execute(text("DELETE FROM hr_groups WHERE id = :gid"), {"gid": gid})
+                                    logger.info(f"[Migration] Removed duplicate JBEC D/W group id={gid} from {gdept}")
+                        if inspect(conn).has_table("hr_locations"):
+                            existing_dw_locs = {
+                                (r[0] or "").strip().lower()
+                                for r in conn.execute(text("SELECT name FROM hr_locations WHERE hr_department = 'jbec_d_w'")).fetchall()
+                            }
+                            dw_emp_locs = [
+                                (r[0] or "").strip()
+                                for r in conn.execute(text("SELECT DISTINCT location FROM hr_employees WHERE hr_department = 'jbec_d_w' AND TRIM(COALESCE(location, '')) <> ''")).fetchall()
+                            ]
+                            for loc_name in dw_emp_locs:
+                                if loc_name and loc_name.lower() not in existing_dw_locs:
+                                    conn.execute(
+                                        text("INSERT INTO hr_locations (name, hr_department, created_by) VALUES (:nm, 'jbec_d_w', 'System')"),
+                                        {"nm": loc_name},
+                                    )
+                                    existing_dw_locs.add(loc_name.lower())
+            except Exception as e:
+                logger.warning(f"[Migration] JBEC D/W employee transfer skipped: {e}")
 
             # Monthly DPR support: site_dpr_entries (dpr_month, dpr_year, nullable equipment_id) & site_dpr_lines (line_date)
             try:
